@@ -88,14 +88,17 @@ function shade(x, y) {
   return TEAL;
 }
 
-function drawIcon(size) {
+// pad: transparent margin in pixels (the Web Store icon wants 96x96 art on 128x128)
+function drawIcon(size, pad = 0) {
   const buf = Buffer.alloc(size * size * 4);
   const S = 4;
+  const inner = size - 2 * pad;
   for (let py = 0; py < size; py++) {
     for (let px = 0; px < size; px++) {
       let r = 0, g = 0, b = 0, a = 0;
       for (let sy = 0; sy < S; sy++) for (let sx = 0; sx < S; sx++) {
-        const c = shade((px + (sx + 0.5) / S) / size, (py + (sy + 0.5) / S) / size);
+        const u = (px - pad + (sx + 0.5) / S) / inner, v = (py - pad + (sy + 0.5) / S) / inner;
+        const c = u < 0 || u > 1 || v < 0 || v > 1 ? null : shade(u, v);
         if (c) { r += c[0]; g += c[1]; b += c[2]; a++; }
       }
       const i = (py * size + px) * 4;
@@ -163,13 +166,15 @@ function zip(entries) {
 }
 
 const files = listFiles(EXT);
-fs.mkdirSync(DIST, { recursive: true });
+fs.mkdirSync(path.join(DIST, 'store-assets'), { recursive: true });
+fs.writeFileSync(path.join(DIST, 'store-assets', 'store-icon-128.png'), drawIcon(128, 16));
 const out = path.join(DIST, `page-export-${manifest.version}.zip`);
 fs.writeFileSync(out, zip(files.map(f => ({ name: f, data: fs.readFileSync(path.join(EXT, f)) }))));
 
 console.log(`extension ${manifest.name} ${manifest.version}`);
 console.log(`files     ${files.join(', ')}`);
 console.log(`package   ${path.relative(DIR, out)} (${fs.statSync(out).size.toLocaleString()} bytes)`);
+console.log(`store icon ${path.join('dist', 'store-assets', 'store-icon-128.png')} (128x128, 96x96 artwork)`);
 console.log('');
 console.log('try it:   chrome://extensions -> Developer mode -> Load unpacked -> pick the extension/ folder');
 console.log('publish:  upload the package above in the Chrome Web Store developer dashboard');
