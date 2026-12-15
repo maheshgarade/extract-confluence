@@ -315,7 +315,7 @@ block at the top of the file. The file is too large for a bookmarklet.
 The extension reads the tab you click it on, when you click it, and the
 connected sites you allowed, while an export runs. It uses your existing browser
 login and saves the result to your own Downloads folder. It has no servers and no
-analytics, and it makes no network requests other than to those sites. See [PRIVACY.md](PRIVACY.md).
+analytics, and it makes no network requests other than to those sites. See [PRIVACY.md](PRIVACY.md), also published at https://gist.github.com/maheshgarade/2d07714e92a787fced11e8c6ac7f5b6d.
 
 ## Build and publish
 

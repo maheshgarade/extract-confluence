@@ -96,9 +96,8 @@ any server.
 - Not sold, not used for anything other than the single purpose, not used for
   creditworthiness or lending.
 
-Privacy policy URL: publish [PRIVACY.md](PRIVACY.md) at a public URL (for
-example, the repository's GitHub Pages or the file view on GitHub) and paste
-that link.
+Privacy policy URL: https://gist.github.com/maheshgarade/2d07714e92a787fced11e8c6ac7f5b6d
+(the public copy of [PRIVACY.md](PRIVACY.md); update the Gist whenever PRIVACY.md changes).
 
 ## Assets to prepare
 
