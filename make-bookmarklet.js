@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * Turn extract-confluence.js into a bookmarklet.
+ * Turn page-export.js into a bookmarklet.
  *
  *   node make-bookmarklet.js
  *
@@ -22,7 +22,7 @@ const fs = require('fs');
 const path = require('path');
 
 const DIR = __dirname;
-const src = fs.readFileSync(path.join(DIR, 'extract-confluence.js'), 'utf8');
+const src = fs.readFileSync(path.join(DIR, 'page-export.js'), 'utf8');
 
 /**
  * Strip comments without touching strings, template literals or regex
@@ -90,6 +90,11 @@ const stripped = stripComments(src)
 const payload = stripped + '\nvoid 0;';
 const url = 'javascript:' + encodeURIComponent(payload);
 
+if (url.length > 65000) {
+  console.error(`bookmarklet would be ${url.length.toLocaleString()} characters; browsers reject bookmarks over ~64k.`);
+  console.error('Use the browser extension or paste page-export.js into the console instead.');
+  process.exit(1);
+}
 fs.writeFileSync(path.join(DIR, 'bookmarklet.txt'), url, 'utf8');
 
 const esc = s => s.replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;');

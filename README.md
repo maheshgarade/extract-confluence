@@ -1,296 +1,284 @@
-# Confluence → Cline, across the Sandbox/NC gap
+# Page Export for Confluence and Jira
 
-Pulls a Confluence design doc **and every page it links to** into a small
-Markdown tree that Cline reads on demand. Replaces the "save as PDF, email it,
-then discover it links to four other pages" loop.
+Export a Confluence page or a Jira issue, plus the pages and issues it links
+to, as **one zip file** that an AI assistant or a person can work from without
+access to Confluence or Jira.
 
-Nothing is installed on the Sandbox — the extractor is JavaScript pasted into
-the Edge console, which is all that machine allows.
+You run it in your own browser, where you are already logged in. It reads
+through the site's own REST API with your session, the same way the
+Confluence or Jira web page does, and saves the result to your Downloads
+folder. It needs no API token, no connector or MCP server, and no admin
+rights, and sends nothing to any server.
 
-## The two machines
+Works with Confluence Cloud and Data Center / Server, Jira Cloud and
+Data Center / Server, and Jira Service Management portal requests.
 
-| | **Sandbox** (aka Citrix) | **NC Laptop** |
+> Not affiliated with or endorsed by Atlassian. Confluence and Jira are trademarks of Atlassian.
+
+## What people use it for
+
+A Confluence page or a Jira epic is usually the source of truth for
+*something*: a feature design, a requirement, an API contract, a bug report, a
+runbook, a decision. The export gives it to whoever needs it, with its
+structure intact:
+
+- **Development tasks.** Give an AI coding assistant the design and the
+  tickets behind a feature: field rules, tables, screenshots, acceptance
+  criteria, and the comments that settled open questions.
+- **Bug fixing.** Take the bug report with its attachments and linked issues,
+  plus the design page that says what should happen.
+- **Test design.** Generate test cases or scenarios from requirements and
+  epics. Tables, mockups and comments survive, unlike in a PDF print.
+- **Reviews and summaries.** Summarize, compare or translate specs and tickets,
+  or check two versions against each other.
+- **Sharing across an access boundary.** Someone with access exports; someone
+  without access (a vendor, a team on another network, an AI tool that cannot
+  log in) works from the zip. Follow your organization's rules for sharing
+  content.
+- **Offline snapshots.** Keep a copy as it was on a given date, and diff it
+  later.
+
+Why not print to PDF? A printed page loses its text layer on some setups, breaks
+tables across pages, flattens links, drops comments and attachments, and leaves
+the reader (human or OCR) to reconstruct all of that.
+
+## What is in the zip
+
+The file is named after what you exported, with the local date and time, so
+repeated exports never overwrite each other:
+
+```
+Customer-Onboarding_123456_2026-12-16_1432.zip     (Confluence: title_page-id_date_time)
+ABC-123_Login-fails-on-SSO_2026-12-16_1432.zip      (Jira: key_summary_date_time)
+```
+
+Everything sits in one folder with the same name:
+
+```
+<name>/
+├── README.md                  how to read the export
+├── INDEX.md                   start here: every item with a one-line summary, and what was left out
+├── manifest.json              machine-readable: items, files, checksums, settings, what was not exported and why
+├── pages/                     Confluence
+│   ├── <id>-<title>.md            readable copy: headings, tables, lists, links, images, comments
+│   ├── <id>-<title>.storage.html  the page source exactly as Confluence stores it (authoritative)
+│   ├── <id>-<title>.view.html     the page as Confluence renders it (included pages filled in)
+│   └── <id>-<title>.comments.json page and inline comments, with replies
+├── issues/                    Jira
+│   ├── <KEY>-<summary>.md         readable copy: details table, description, rich-text fields
+│   │                              (e.g. acceptance criteria), child issues, linked issues,
+│   │                              web links, attachments, comments, optional history
+│   ├── <KEY>.json                 the full REST answer: every field, field names (authoritative)
+│   └── <KEY>.comments.json        comments with author, date, visibility
+└── attachments/
+    └── <page id or issue key>/<file>   images and files (Jira: every file on the issue)
+```
+
+Links between exported items are relative (`../issues/ABC-124-….md`); links to
+anything else keep their web address. Images and files point into
+`attachments/`, at the place where they appear in the text.
+
+**Everything is tied to its place in the text:**
+
+- **Headings** get GitHub-style anchors (`#field-rules`; a repeated heading becomes
+  `#details-1`). The manifest lists them per item as `outline`.
+- **Images, diagrams and files** stay inline. The manifest lists each one in
+  `references`, with its `section` (heading path), `anchor`, nearby `context`
+  text and `position`. A tool can therefore tie a screenshot to the step or
+  field rule next to it.
+- **Inline comments** get a footnote mark right after the commented text
+  (`Main flow[^c1]`), with the whole thread as the footnote under
+  "Inline comments". In `comments.json` each one has `markerRef` (Confluence's
+  marker id), `footnote` and `anchoredAt` (file, section, anchor, context).
+  Page comments stay in a normal "Comments" list.
+
+### `manifest.json`
+
+| Field | Meaning |
+|---|---|
+| `format`, `formatVersion` | `page-export`, `1` |
+| `extractor` | tool and version |
+| `source`, `root`, `exportedAt`, `name` | which site, which page or issue, when, file name |
+| `settings` | the settings used, so the export can be repeated |
+| `counts` | pages, issues, files, files not included, comments, unfollowed links, failures, requests, seconds |
+| `complete`, `warnings` | `false` with the reason when a limit was hit or the export was cancelled |
+| `pages[]` | per Confluence page: id, title, space, url, version, updated, breadcrumbs, depth, `via`, labels, files with SHA-256, links, children, included pages, Jira keys, external links, images, linked files, diagrams, all attachments, comment count, `outline`, `references`, `inlineComments` |
+| `issues[]` | per Jira issue: key, title, type, status, priority, project, dates, people, labels, components, versions, depth, `via`, parent, children, linked issues (with relation), web links, issue keys found in custom fields, attachments, comment count, `outline`, `references` |
+| `unfollowed[]` | every linked page or issue that is **not** in the zip, with a `reason` |
+| `crossSiteLinks[]` | links to Confluence or Jira on **another** site (for example, a Jira issue that links a Confluence page) |
+
+`via` says how an item was reached: `root`, `link`, `child`, `include`,
+`parent` or `mention`.
+
+`unfollowed[].reason`:
+
+| Reason | Meaning |
+|---|---|
+| `depth` | beyond the link depth setting |
+| `other-space`, `other-project` | outside the allowed spaces or projects |
+| `no-access` | your account cannot open it |
+| `not-found` | deleted or moved |
+| `too-large` | linked page bigger than the size limit |
+| `excluded-title` | title matched a skip pattern |
+| `page-cap` | the item limit was reached first |
+| `cancelled` | you pressed Cancel |
+| `title-not-found`, `title-lookup-cap` | a title-only link that could not be resolved |
+| `children-off`, `links-off` | that kind of link is switched off |
+| `network`, `error` | the request failed after retries (`detail` has the message) |
+
+## Linked pages and issues: how deep it goes
+
+- **Depth 0:** only the page or issue you are on.
+- **Depth 1** (default): adds what it links to, and its children.
+  - Confluence children are child pages.
+  - Jira children are sub-tasks, and an epic's issues (`"Epic Link" = KEY`, or
+    `parent = KEY` on newer sites).
+  - Jira links are issue links, the parent, and issues linked in the text.
+- **Depth 2 and 3:** add the links of those, and so on. For an epic, depth 2
+  reaches the sub-tasks of its stories.
+- **Included Confluence pages** ("include page" / "excerpt include") are always
+  exported, whatever the depth: they are part of the page.
+
+Why the default is 1: on a well-linked design page, depth 2 was measured at
+roughly twice the size, with almost half of it on unrelated pages. It also hit
+the item limit, which makes the result depend on crawl order. If one linked
+item matters, export it on its own; `INDEX.md` lists which items were left out.
+
+The export reads only the site it was started on. A Jira issue that links to a
+Confluence page on another site is listed under `crossSiteLinks`. Export that
+page from Confluence and keep both zips together.
+
+## Install and use
+
+### Browser extension (Chrome, Edge)
+
+1. Install **Page Export for Confluence and Jira** from the Chrome Web Store, or
+   load it unpacked (see *Build*).
+2. Open the Confluence page or Jira issue.
+3. Click the extension icon (or press **Alt+Shift+E**), check the settings, and
+   click **Export**.
+4. Progress is shown in the popup and in a small box at the bottom of the page.
+   You can close the popup. **Cancel** stops the export and still saves what
+   was collected so far.
+5. The zip appears in your Downloads folder.
+
+Settings are remembered and synced with your browser profile.
+
+### Without installing anything (browser console)
+
+Use this where extensions are blocked.
+
+1. Open the page or issue, press `F12`, and open **Console**.
+2. Paste the whole of [`page-export.js`](page-export.js) and press Enter. Some
+   browsers first ask you to type `allow pasting`.
+
+To change settings, run this before pasting:
+`window.__CONFLUENCE_EXPORT_CFG__ = { depth: 2 }`. You can also edit the `CFG`
+block at the top of the file. The file is too large for a bookmarklet.
+
+## Settings
+
+| Setting (popup / `CFG`) | Default | What it does |
 |---|---|---|
-| Has | Confluence, Edge, mailbox | the code repo, Cline, install rights |
-| Allows | browser + F12 console only, no installs | anything |
-| Runs | `extract-confluence.js` (pasted into Edge) | `split-bundle.js` (Node) |
+| Link depth / `depth` | `1` | Link hops to follow (0–3) |
+| Files / `attachments` | images and linked files | `referenced`: Confluence images, linked files and diagram previews, plus every file on a Jira issue. `all`: also every other Confluence page attachment. `none`: no files; they are still listed |
+| Comments / `includeComments` | on | Page, inline and issue comments, with replies |
+| Children / `followChildren` | on | Child pages; sub-tasks and epic issues |
+| Linked items / `followLinks` | on | Pages linked from the text; issue links, parent, issues in the text |
+| Format / `output` | zip | `zip`, or `bundle` (one Markdown text file, no files or source) |
+| Fetch included pages / `followIncludes` | on | Confluence include macros |
+| Stay in this space / `sameSpaceOnly` | on | Skip linked Confluence pages in other spaces |
+| Also allow spaces / `extraSpaces` | — | Space keys allowed anyway |
+| Stay in this project / `sameProjectOnly` | off | Skip linked Jira issues in other projects |
+| Also allow projects / `extraProjects` | — | Project keys allowed anyway |
+| Change history / `includeHistory` | off | Jira field changes over time |
+| Max pages + issues / `maxPages` | `80` | Hard stop for one export |
+| Skip linked pages over / `maxPageTokens` | `25000` | Size limit for linked pages (≈ 4 characters per token); 0 = none. Never applies to the start page |
+| Skip a file over / `maxFileBytes` | 25 MB | Per-file limit |
+| Stop files after / `maxTotalBytes` | 500 MB | Total limit for files |
+| Skip titles / `excludeTitles` | `\[Deprecated\]` | Regular expressions matched against page titles and issue summaries |
+| Leave out table rows / `dropTableRows` | history log, incoming links | Rows left out of the Markdown (the source files keep them) |
+| Pause between requests / `delayMs` | `100` | Keeps the load on the server low |
+| `timeoutMs`, `retries` (console only) | 30 s, 4 | Per-request timeout; retries on rate limits, server errors and network errors |
+
+## How it handles problems
+
+| Situation | What happens |
+|---|---|
+| Not a Confluence page or Jira issue (dashboard, search, board, browser page) | The popup says so and Export stays disabled |
+| Session expired, or a login / single sign-on page comes back instead of data | Stops with "your session has expired: reload, log in, try again" |
+| Rate limited (HTTP 429) or server busy (5xx) | Waits (honouring `Retry-After`), then retries with backoff |
+| Network error or timeout | Retries with backoff, then records the item as `network` |
+| A linked page or issue you cannot open | Skipped, listed as `no-access`; the export continues |
+| No agent access to a service desk request | Exported through the customer portal API instead |
+| Jira Cloud retired the old search API | Uses the newer search API automatically |
+| Confluence Cloud REST v1 unavailable | Falls back to REST v2; if that fails too, exports the page as shown in the tab |
+| File too large, or the total file limit reached | File skipped and listed with the reason |
+| Same file name twice | Saved as `name-2.ext` |
+| Unsafe file names (Windows reserved names, `:`, `?`, very long names) | Cleaned up |
+| Invalid setting (bad pattern, wrong key, number out of range) | Shown in the popup; numbers are clamped |
+| Page open in the editor | Warns that the last published version is exported |
+| Export already running in the tab | Shows its progress and offers Cancel |
+| Cancel | Finishes the item in progress, saves a zip marked incomplete |
+| Anything unexpected | Stops with the error message; the console has the details |
+
+## Limits
+
+- Only the site the export starts on is read. Links to other Confluence or Jira
+  sites are listed, not followed.
+- Images hosted on other websites are not downloaded; their address is kept.
+- Diagrams without a PNG preview, and live Jira tables inside Confluence, are
+  kept as names or issue keys. The page source still has the macro.
+- Only the current version of a page is exported. Jira change history is
+  optional.
+- Tables with merged cells become a simple grid in the Markdown. The source
+  files keep the original.
+
+## Privacy
+
+The extension reads only the tab you click it on, and only when you click it. It
+uses your existing session in the browser and saves the result to your own
+Downloads folder. It has no servers, no analytics, and makes no network requests
+other than to the site you are exporting from. See [PRIVACY.md](PRIVACY.md).
+
+## Build and publish
 
 ```
-  SANDBOX (Citrix)                EMAIL                NC LAPTOP
-  Confluence + Edge + mailbox   (unchanged)         Cline + the repo
-  ───────────────────────                           ─────────────────
-  paste script in F12     ──▶  one .txt attachment ──▶ node split-bundle.js
-  → lands in Downloads         (was: N× PDF)          → confluence/ in repo
-  → attach from there
+node build-extension.js
 ```
 
-Because Edge and the mailbox are both inside the Citrix session, the exported
-file never has to cross the Citrix boundary before you send it — you attach it
-from the Sandbox's own Downloads folder, exactly like you do with PDFs today.
-The email step is completely unchanged; only the attachment type differs.
+The build:
+1. copies `page-export.js` into `extension/`, so the extension and the console
+   route run the same code;
+2. draws the icons;
+3. checks the manifest;
+4. writes `dist/page-export-<version>.zip`.
 
-## Why this beats emailing PDFs
+- **Try it:** in `chrome://extensions`, turn on Developer mode, click
+  **Load unpacked**, and pick the `extension/` folder. After changing the code,
+  run the build again and click the reload icon on the extension card.
+- **Publish:** upload the zip from `dist/` in the Chrome Web Store developer
+  dashboard. The listing text and the permission explanations are in
+  [STORE-LISTING.md](STORE-LISTING.md).
 
-| | PDF per page | This |
-|---|---|---|
-| Linked pages | you export each one by hand, or lose them | followed automatically, one export |
-| Emails per design doc | one per page, or a fat multi-attachment mail | one |
-| Attachment size, 12 pages | several MB | ~60 KB |
-| Tokens for a 20-page doc | ~25–40k | ~10–15k stored, ~4–8k actually read |
-| Tables | flattened into unparseable whitespace | real pipe tables |
-| Re-sync after an edit | redo the whole manual loop | re-run, ~30 seconds |
+You need Node 18 or later to build. The extension itself has no dependencies.
 
-The fourth row is the real win. Cline opens `INDEX.md` (~1–2k tokens), picks the
-two or three pages that matter, and follows `[Auth Flow](./222-auth-flow.md)`
-links itself. You stop being the retrieval layer.
+## Other output: a Markdown library
 
----
-
-## Before anything else: two checks on the Sandbox (5 minutes)
-
-Do these before investing time. Either one can veto the whole approach.
-
-**1. Is F12 available?** Open Confluence in Edge on the Sandbox and press `F12`.
-If DevTools is disabled by Group Policy, stop — we'd need the browser-extension
-route instead.
-
-**2. Does the REST API answer?** In the Console, type `allow pasting` + Enter
-(one-time Edge anti-scam gate), then paste this one-liner on any Confluence page:
-
-```js
-fetch(location.origin + '/wiki/rest/api/content/' + location.pathname.match(/\/pages\/(\d+)/)[1] + '?expand=body.view', {credentials:'same-origin'}).then(r => console.log(r.status, r.ok ? 'REST OK' : 'BLOCKED'))
-```
-
-`200 REST OK` means everything here works. A `401`/`403` means your instance
-restricts REST for regular users, and we fall back to scraping the rendered page.
-
----
-
-## Step 1 — extract (Sandbox, in Edge)
-
-1. Open the **root** design-doc page in Edge.
-2. `F12` → **Console** → paste all of [`extract-confluence.js`](extract-confluence.js) → Enter.
-3. Watch the log. A `.txt` file lands in the Sandbox's Downloads folder.
+`output: 'bundle'` writes one plain-text file, which is useful when mail filters
+block zips. [`split-bundle.js`](split-bundle.js) turns it into a Markdown folder
+with an `INDEX.md` and a "Referenced by" section on each page:
 
 ```
-[confluence] root page 111 | depth 2 | max 60 pages
-[confluence] [1/60] d0 Payment Service Design (14,204 chars)
-[confluence] [2/60] d1 Auth Flow (6,881 chars)
-...
-[confluence] done: 12 pages, 61,004 chars, ~15,251 tokens
+node split-bundle.js "<path to the .txt file>"
 ```
-
-**First real run: set `depth: 0`.** That exports just the page you're on, so you
-can eyeball the Markdown quality before crawling 60 pages. Then raise it to 2.
-
-**Re-running without pasting again:** DevTools → **Sources** → **Snippets** →
-New snippet → paste once → `Ctrl+Enter` runs it. Snippets persist across browser
-restarts in the Citrix profile, so future exports are two clicks. Nothing is
-installed.
-
-### Tuning
-
-Edit the `CFG` block at the top:
-
-| Setting | Default | Notes |
-|---|---|---|
-| `depth` | `1` | **Leave this at 1.** See below. 0 = this page only. |
-| `maxPages` | `80` | Hard stop so one stray link can't pull in a whole space. |
-| `maxPageTokens` | `25000` | Skip individual pages bigger than this. One 45k-token page costs more than everything else combined. |
-| `excludeTitles` | `['\\[Deprecated\\]']` | Case-insensitive regex list, matched against page titles. |
-| `sameSpaceOnly` | `true` | Ignores pages outside the root page's space. |
-| `extraSpaces` | `[]` | e.g. `['ARCH','PLATFORM']` to widen scope. |
-| `followChildren` | `true` | Child pages in the page tree. |
-| `followLinks` | `true` | Pages linked from the body text. |
-| `resolveTitleLinks` | `true` | **Data Center only, important.** DC renders internal links as `/display/SPACE/Page+Title` with no page id. Without this, most links on a DC page are neither followed nor turned into relative file links. Costs one extra request per unique title, cached for the run. |
-| `maxResolutions` | `400` | Cap on those title lookups. |
-| `dropTableRows` | `['history log', 'other incoming links']` | Table rows whose first cell matches are dropped — changelog and back-reference noise. Add your own row labels here. |
-| `output` | `'bundle'` | `'bundle'` = one file to email. `'files'` = finished folder, see Option B. |
-| `extension` | `'txt'` | Bundle mode. `.txt` survives mail filters that quarantine `.md`. |
-
-### Why depth 1, not 2
-
-Measured on `Blue -DI-CPQ-CS-001-05 Apply a Discount`:
-
-| | depth 1 | depth 2 |
-|---|---|---|
-| Pages | ~41 | 60 — **cap hit, queue not empty** |
-| Tokens | ~168k | ~320k |
-| Second-hop pages | — | 19 pages, **47% of the bundle** |
-| Title lookups | 33 | 400 — **cap hit** |
-| Root's 42 links captured | 40 | 40 |
-
-Depth 2 adds nothing to the root page's own coverage — both capture 40 of 42 —
-while nearly doubling the size. What it *does* add is the references of your
-references: `Quote Validations` (47k tokens), `Create Service Request` (44k),
-`Accept or Decline Ticket` (23k). That's 36% of the bundle on three pages
-unrelated to discounts.
-
-Worse, depth 2 hits both caps, so the crawl stops mid-queue: you get whatever BFS
-reached first, which is incomplete *and* order-dependent. Depth 1 completes, so
-it's reproducible.
-
-**To go deeper on one referenced page, re-run the extractor with that page as the
-root.** That beats trying to capture the whole graph in one pass.
-
-The script now warns loudly in the console if either cap is reached.
-
-### Notes for Confluence Data Center
-
-This runs against DC (`confluence-datacenter.du.ae`) as well as Cloud. Three DC
-specifics are handled:
-
-- **Title links.** DC's `/display/SPACE/Page+Title` links carry no page id, so
-  they're resolved to ids via the search API before crawling. On a link-heavy
-  design page this is the difference between following ~9 links and ~40.
-- **Page URLs** come from the API's own `_links.webui`, so the `url` in each
-  page's front matter is a real, clickable DC link.
-- **draw.io macros** dump a ~1,000-character base64 config blob into the page
-  text. That's decoded far enough to keep the diagram's name and the rest is
-  discarded — `[diagram: Discounts on Review step]` instead of ~270 tokens of
-  noise.
-
----
-
-## Step 2 — get it to the NC Laptop (pick one)
-
-### Option A — one `.txt` attachment (default, start here)
-
-Attach the file from the Sandbox's Downloads and mail it to yourself, exactly as
-you do with PDFs. On the NC Laptop:
-
-```bash
-node split-bundle.js "C:/Users/maga0721/Downloads/confluence-payment-service-design-2026-08-13.txt"
-```
-
-Lowest risk — `.txt` is almost never filtered. Needs Node 18+ on the NC Laptop,
-which you have.
-
-The `.txt` is only the **transport** format — one file is easy to email. The
-splitter turns it into the real deliverable:
-
-```
-confluence/
-  INDEX.md                                            <- read first
-  pages/blue-di-cpq-cs-001-05-apply-a-discount.md
-  pages/blue-di-cpq-cs-001-view-group-offering-configuration-page.md
-  pages/blue-cpq-msg064.md
-```
-
-Filenames come from the page title. The Confluence id is appended only when two
-pages slugify identically, so names stay readable and stay unique — and
-`confluence_id` is always in the front matter, so nothing is lost.
-
-Each page carries:
-
-- **YAML front matter** — title, `confluence_id`, space, url, version, updated,
-  and `images_not_captured` when visuals were dropped.
-- **Inline links rewritten** to `./other-page.md`. Pages outside the crawl keep
-  their real Confluence URL so you can still click through.
-- **A `## Page relationships` block** giving the graph in both directions:
-
-  ```markdown
-  ## Page relationships
-
-  **Parent:** [Blue -DI-CPQ-CS-001 View Group Offering Configuration Page](./blue-di-cpq-cs-001-view-group-offering-configuration-page.md)
-
-  **Sub-pages:**
-  - [Blue -DI-CPQ-CS-001-06 Summary tab](./blue-di-cpq-cs-001-06-summary-tab.md)
-
-  **References:**
-  - [Blue -CPQ-MSG064](./blue-cpq-msg064.md)
-
-  **Referenced by:**
-  - [Blue -DI-CPQ-CS-AP-001 Apply a Card Discount](./blue-di-cpq-cs-ap-001-apply-a-card-discount.md)
-  ```
-
-**Referenced by** is the edge an LLM cannot derive on its own — it answers "what
-depends on this page", which is what you need when changing behaviour. Sub-pages
-(part of this design item) are kept separate from references (cross-links to
-other design items), because they mean different things.
-
-### Option B — a zip, no tooling anywhere
-
-Set `output: 'files'` in `CFG`. The script downloads the finished folder as
-separate files (Edge asks once to allow multiple downloads). In the Sandbox's
-Downloads: select them → right-click → **Compress to ZIP** → email that. On the
-NC Laptop, unzip into the repo as `confluence/`. No Node, no scripts.
-
-Fallback if Node is ever unavailable. Tradeoff: mail filters block `.zip` more
-often than `.txt`.
-
-### Option C — no attachment at all
-
-If attachments are the problem, run this in the console after the export:
-
-```
-copy(__CONFLUENCE_BUNDLE__)
-```
-
-`copy()` is a built-in DevTools function; it puts the whole bundle on the
-clipboard. Since Outlook is inside the same Citrix session, paste it straight
-into the email body — it's plain text. On the NC Laptop, save the body as a
-`.txt` and run `split-bundle.js` on it.
-
----
-
-## Step 3 — point Cline at it (NC Laptop)
-
-With `confluence/` in the repo, open a Cline task with:
-
-```
-@confluence/INDEX.md
-```
-
-Drop [`.clinerules`](.clinerules) in the repo root — it tells Cline to start
-from the index and follow relative links instead of asking you for more exports.
-
-Do **not** `@`-mention the whole `confluence/` folder. That loads every page and
-throws away the entire point.
-
----
-
-## Re-syncing
-
-Re-run step 1 on the Sandbox, email, re-run step 2 on the NC Laptop. About 30
-seconds of work plus the email. Use `--clean` on `split-bundle.js` if pages were
-deleted upstream. If you commit `confluence/` to git, the diff shows exactly what
-changed in the design doc since last time — something PDFs never gave you.
-
----
-
-## Limitations, honestly
-
-- **Visual content doesn't come through**, but it matters less than you'd expect.
-  Checked against a PDF export of a real page (`Blue -DI-CPQ-CS-001-05 Apply a
-  Discount`), the images fall into three groups:
-
-  | Type | What happens | Impact |
-  |---|---|---|
-  | Annotated UI screenshots (most draw.io macros here) | The numbered "Layout Description" table that follows survives intact — row 8 describes callout 8 in the picture. That table *is* the legend. | **Low** — semantics preserved, only pixel layout lost |
-  | True diagrams (e.g. `LC Discount.png`, an 8-state lifecycle machine) | Reduced to `[image: LC Discount.png]`. Nearby tables cover most transitions, but terminal states visible only in the picture are lost. | **Medium** — send that one screenshot alongside |
-  | Icons, toggles, buttons (32×32, 40×40) | Dropped | **None** |
-
-  Pages with dropped visuals list them in an `images_not_captured:` front-matter
-  field and are flagged in `INDEX.md` as "N images not captured", so you can see
-  at a glance which pages might need a screenshot emailed with them.
-- **Attachments aren't downloaded** — links to them are dropped.
-- **Restricted pages** are skipped with a `403` note in the log rather than
-  failing the run. If a page you expected is missing, check the log.
-- **Comments are excluded** by design; usually noise for an LLM.
-- **The Confluence session must be live.** If everything 401s, reload the tab
-  and re-run.
-- **If F12 is disabled by policy on the Sandbox**, none of this runs — check first.
-- Large tables with merged cells flatten to a best-effort grid.
 
 ## Files
 
-| File | Runs where | Purpose |
-|---|---|---|
-| [`extract-confluence.js`](extract-confluence.js) | Sandbox, Edge console | Crawls the page graph, converts to Markdown, downloads the result |
-| [`split-bundle.js`](split-bundle.js) | NC Laptop, Node | Splits the bundle into `confluence/` + builds `INDEX.md` |
-| [`.clinerules`](.clinerules) | NC Laptop, Cline reads it | Teaches Cline index-first retrieval |
-
-> Note: `python` on the NC Laptop is a broken install with no stdlib, and the
-> 3.13 the `py` launcher advertises points at a missing exe. That's why the
-> splitter is Node. Unrelated to this tool, but it will bite you elsewhere.
+| File | Purpose |
+|---|---|
+| [`page-export.js`](page-export.js) | The exporter. Runs in the browser (extension or console) |
+| [`extension/`](extension/) | Browser extension: popup, settings, manifest, icons |
+| [`build-extension.js`](build-extension.js) | Builds and packs the extension |
+| [`split-bundle.js`](split-bundle.js) | Turns a text bundle into a Markdown folder |
+| [`PRIVACY.md`](PRIVACY.md), [`STORE-LISTING.md`](STORE-LISTING.md) | Privacy policy and Web Store listing text |

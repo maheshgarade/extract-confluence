@@ -1,0 +1,119 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Page Export for Confluence and Jira</title>
+<link rel="stylesheet" href="popup.css">
+</head>
+<body>
+<header>
+  <img src="icons/icon32.png" alt="" width="20" height="20">
+  <h1>Page Export for Confluence and Jira</h1>
+</header>
+
+<section id="page" class="card" aria-live="polite">
+  <div id="pageStatus" class="muted">Checking this tab…</div>
+  <div id="pageTitle" class="title"></div>
+</section>
+
+<section class="card">
+  <div class="row">
+    <label for="depth">Link depth</label>
+    <select id="depth">
+      <option value="0">0 — only this page / issue</option>
+      <option value="1">1 — plus what it links to</option>
+      <option value="2">2 — plus their links</option>
+      <option value="3">3 — one more level</option>
+    </select>
+  </div>
+  <p class="hint">Jira: children are sub-tasks and an epic's issues. Confluence: included pages are always exported. Anything not followed is listed in the export.</p>
+  <div class="row">
+    <label for="attachments">Files</label>
+    <select id="attachments">
+      <option value="referenced">Images and linked files</option>
+      <option value="all">All attachments</option>
+      <option value="none">None</option>
+    </select>
+  </div>
+  <div class="checks">
+    <label><input type="checkbox" id="includeComments"> Comments</label>
+    <label><input type="checkbox" id="followChildren"> Children</label>
+    <label><input type="checkbox" id="followLinks"> Linked items</label>
+  </div>
+</section>
+
+<details class="card" id="advanced">
+  <summary>More settings</summary>
+  <div class="row">
+    <label for="output">Format</label>
+    <select id="output">
+      <option value="zip">Zip (recommended)</option>
+      <option value="bundle">One Markdown text file</option>
+    </select>
+  </div>
+  <h2>Confluence</h2>
+  <div class="checks">
+    <label><input type="checkbox" id="followIncludes"> Fetch included pages</label>
+    <label><input type="checkbox" id="sameSpaceOnly"> Stay in this space</label>
+  </div>
+  <div class="row">
+    <label for="extraSpaces">Also allow spaces</label>
+    <input type="text" id="extraSpaces" placeholder="e.g. ARCH, API" autocomplete="off">
+  </div>
+  <h2>Jira</h2>
+  <div class="checks">
+    <label><input type="checkbox" id="sameProjectOnly"> Stay in this project</label>
+    <label><input type="checkbox" id="includeHistory"> Change history</label>
+  </div>
+  <div class="row">
+    <label for="extraProjects">Also allow projects</label>
+    <input type="text" id="extraProjects" placeholder="e.g. CORE, OPS" autocomplete="off">
+  </div>
+  <h2>Limits</h2>
+  <div class="row">
+    <label for="maxPages">Max pages + issues</label>
+    <input type="number" id="maxPages" min="1" max="1000">
+  </div>
+  <div class="row">
+    <label for="maxPageTokens">Skip linked pages over (tokens, 0 = no limit)</label>
+    <input type="number" id="maxPageTokens" min="0" step="1000">
+  </div>
+  <div class="row">
+    <label for="maxFileMB">Skip a file over (MB)</label>
+    <input type="number" id="maxFileMB" min="1" max="2000">
+  </div>
+  <div class="row">
+    <label for="maxTotalMB">Stop files after (MB total)</label>
+    <input type="number" id="maxTotalMB" min="1" max="4000">
+  </div>
+  <div class="row col">
+    <label for="excludeTitles">Skip titles matching (one pattern per line)</label>
+    <textarea id="excludeTitles" rows="2" spellcheck="false"></textarea>
+  </div>
+  <div class="row col">
+    <label for="dropTableRows">Leave out table rows whose first cell is (one per line)</label>
+    <textarea id="dropTableRows" rows="2" spellcheck="false"></textarea>
+  </div>
+  <div class="row">
+    <label for="delayMs">Pause between requests (ms)</label>
+    <input type="number" id="delayMs" min="0" max="5000" step="50">
+  </div>
+  <button type="button" id="reset" class="link">Reset to defaults</button>
+</details>
+
+<div id="formError" class="error" role="alert" hidden></div>
+<div class="actions">
+  <button type="button" id="export" class="primary" disabled>Export</button>
+  <button type="button" id="cancel" class="secondary" hidden>Cancel</button>
+</div>
+
+<section id="progress" class="card" hidden aria-live="polite">
+  <div id="result" class="result"></div>
+  <pre id="log"></pre>
+</section>
+
+<footer class="muted">Runs in your browser with your own login. Nothing is sent anywhere: the zip goes to your Downloads folder. Shortcut: Alt+Shift+E.</footer>
+
+<script src="popup.js"></script>
+</body>
+</html>

@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /**
  * Split a Confluence bundle (produced by extract-confluence.js in the browser)
- * into a token-efficient Markdown tree that Cline can read lazily.
+ * into a token-efficient Markdown tree that an AI assistant can read lazily.
  *
  *   node split-bundle.js "C:/Users/you/Downloads/confluence-foo-2026-08-13.md"
  *
@@ -13,7 +13,7 @@
  *     pages/12346-auth-flow.md
  *
  * Cross-page links inside the Markdown are rewritten to relative file paths, so
- * Cline follows them by reading the next file instead of asking you for another
+ * The assistant follows them by reading the next file instead of asking you for another
  * PDF export. Pages outside the crawl scope keep their real Confluence URL so
  * you can still click through.
  *
@@ -262,9 +262,9 @@ function main() {
   if (perDoc) {
     const n = buildLibraryIndex(libraryRoot);
     console.log(`\nlibrary index rebuilt: ${n} design item(s) in ${libraryRoot}`);
-    console.log(`\nIn Cline, start with:  @${path.basename(libraryRoot)}/INDEX.md`);
+    console.log(`\nIn your AI assistant, start with:  @${path.basename(libraryRoot)}/INDEX.md`);
   } else {
-    console.log(`\nIn Cline, start with:  @${path.basename(outAbs)}/INDEX.md`);
+    console.log(`\nIn your AI assistant, start with:  @${path.basename(outAbs)}/INDEX.md`);
   }
 }
 
