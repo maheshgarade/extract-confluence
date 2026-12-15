@@ -119,7 +119,9 @@ const referenced = [
   manifest.action && manifest.action.default_popup,
   ...Object.values(manifest.icons || {}),
   ...Object.values((manifest.action && manifest.action.default_icon) || {}),
-  'page-export.js', 'popup.js', 'popup.css',
+  'page-export.js', 'popup.js', 'popup.css', 'settings.js',
+  manifest.background && manifest.background.service_worker,
+  manifest.options_ui && manifest.options_ui.page, 'options.js', 'options.css',
 ].filter(Boolean);
 for (const f of referenced) if (!fs.existsSync(path.join(EXT, f))) problems.push(`missing file: ${f}`);
 if (problems.length) { console.error('manifest problems:\n  ' + problems.join('\n  ')); process.exit(1); }

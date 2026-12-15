@@ -1,120 +1,38 @@
 'use strict';
-
-// Defaults shown in the popup. toCfg() maps them onto the exporter's settings.
-const DEFAULTS = {
-  depth: 1,
-  attachments: 'referenced',
-  includeComments: true,
-  followChildren: true,
-  followLinks: true,
-  output: 'zip',
-  followIncludes: true,
-  sameSpaceOnly: true,
-  extraSpaces: '',
-  sameProjectOnly: false,
-  includeHistory: false,
-  extraProjects: '',
-  maxPages: 80,
-  maxPageTokens: 25000,
-  maxFileMB: 25,
-  maxTotalMB: 500,
-  excludeTitles: '\\[Deprecated\\]',
-  dropTableRows: 'history log\nother incoming links\nincoming links',
-  delayMs: 100,
-};
+/* Popup: the page or issue in this tab, quick settings, export / cancel and
+   progress. Everything else lives on the settings page (options.html).
+   Uses settings.js. */
 
 const $ = id => document.getElementById(id);
-const lines = s => String(s || '').split('\n').map(x => x.trim()).filter(Boolean);
-const keys = s => String(s || '').split(/[\s,;]+/).map(x => x.trim().toUpperCase()).filter(Boolean);
-const clamp = (v, lo, hi, dflt) => { const n = Number(v); return Number.isFinite(n) ? Math.min(hi, Math.max(lo, Math.round(n))) : dflt; };
+const QUICK = ['depth', 'attachments', 'includeComments', 'followChildren', 'followLinks'];
+let settings = { ...PE_DEFAULTS };
+let sites = [];
 let tabId = null;
-let running = false;
+let tabOrigin = '';
 
-/** Settings -> exporter config, or a list of problems to show instead. */
-function toCfg(s) {
-  const problems = [];
-  const patterns = lines(s.excludeTitles);
-  for (const p of patterns) {
-    try { new RegExp(p, 'i'); } catch (e) { problems.push(`"${p}" is not a valid pattern (${e.message})`); }
-  }
-  for (const k of keys(s.extraSpaces)) if (!/^[A-Z0-9~_.-]+$/i.test(k)) problems.push(`"${k}" does not look like a space key`);
-  for (const k of keys(s.extraProjects)) if (!/^[A-Z][A-Z0-9_]*$/.test(k)) problems.push(`"${k}" does not look like a project key`);
-  const cfg = {
-    depth: clamp(s.depth, 0, 3, 1),
-    attachments: ['referenced', 'all', 'none'].includes(s.attachments) ? s.attachments : 'referenced',
-    includeComments: !!s.includeComments,
-    followChildren: !!s.followChildren,
-    followLinks: !!s.followLinks,
-    output: s.output === 'bundle' ? 'bundle' : 'zip',
-    followIncludes: !!s.followIncludes,
-    sameSpaceOnly: !!s.sameSpaceOnly,
-    extraSpaces: keys(s.extraSpaces),
-    sameProjectOnly: !!s.sameProjectOnly,
-    includeHistory: !!s.includeHistory,
-    extraProjects: keys(s.extraProjects),
-    maxPages: clamp(s.maxPages, 1, 1000, DEFAULTS.maxPages),
-    maxPageTokens: clamp(s.maxPageTokens, 0, 10000000, DEFAULTS.maxPageTokens),
-    maxFileBytes: clamp(s.maxFileMB, 1, 2000, DEFAULTS.maxFileMB) * 1024 * 1024,
-    maxTotalBytes: clamp(s.maxTotalMB, 1, 4000, DEFAULTS.maxTotalMB) * 1024 * 1024,
-    excludeTitles: patterns,
-    dropTableRows: lines(s.dropTableRows).map(x => x.toLowerCase()),
-    delayMs: clamp(s.delayMs, 0, 5000, DEFAULTS.delayMs),
-  };
-  return { cfg, problems };
-}
-
-function readForm() {
-  const s = {};
-  for (const k of Object.keys(DEFAULTS)) {
-    const el = $(k);
-    if (el) s[k] = el.type === 'checkbox' ? el.checked : el.value;
-  }
+function readQuick() {
+  const s = { ...settings };
+  for (const k of QUICK) { const el = $(k); s[k] = el.type === 'checkbox' ? el.checked : el.value; }
   return s;
 }
-
-function writeForm(s) {
-  for (const k of Object.keys(DEFAULTS)) {
-    const el = $(k);
-    if (!el) continue;
-    if (el.type === 'checkbox') el.checked = !!s[k];
-    else el.value = s[k] ?? DEFAULTS[k];
-  }
-  syncEnabled();
-}
-
-// Options that only apply to the zip format
-function syncEnabled() {
-  const zip = $('output').value === 'zip';
-  for (const id of ['attachments', 'includeComments', 'maxFileMB', 'maxTotalMB', 'includeHistory']) $(id).disabled = !zip;
-}
-
-async function save() {
-  try { await chrome.storage.sync.set(readForm()); }
-  catch (_) {
-    try { await chrome.storage.local.set(readForm()); } catch (__) { /* settings just won't be remembered */ }
-  }
-}
-
-async function load() {
-  try { return await chrome.storage.sync.get(DEFAULTS); }
-  catch (_) {
-    try { return await chrome.storage.local.get(DEFAULTS); } catch (__) { return { ...DEFAULTS }; }
-  }
+function writeQuick(s) {
+  for (const k of QUICK) { const el = $(k); if (el.type === 'checkbox') el.checked = !!s[k]; else el.value = s[k] ?? PE_DEFAULTS[k]; }
+  const textOnly = s.output === 'bundle';
+  $('attachments').disabled = textOnly;
+  $('includeComments').disabled = textOnly;
 }
 
 function showProblems(list) {
   const el = $('formError');
   el.hidden = !list.length;
-  el.textContent = list.length ? 'Please fix:\n• ' + list.join('\n• ') : '';
+  el.textContent = list.length ? 'Please fix in the settings:\n• ' + list.join('\n• ') : '';
 }
-
 function setResult(text, kind) {
   $('progress').hidden = false;
   const r = $('result');
   r.textContent = text;
   r.className = 'result' + (kind ? ' ' + kind : '');
 }
-
 function appendLog(text) {
   $('progress').hidden = false;
   const log = $('log');
@@ -122,11 +40,19 @@ function appendLog(text) {
   log.textContent = all.split('\n').slice(-200).join('\n');
   log.scrollTop = log.scrollHeight;
 }
-
 function setRunning(on) {
-  running = on;
   $('export').disabled = on;
   $('cancel').hidden = !on;
+}
+
+async function describeSites() {
+  const acc = await peSiteAccess(sites);
+  const usable = acc.filter(a => a.url && !a.invalid && (a.granted || a.origin === tabOrigin));
+  const waiting = acc.filter(a => a.url && !a.invalid && !a.granted && a.origin !== tabOrigin);
+  const line = $('sitesLine');
+  if (!acc.length) line.textContent = 'No connected sites: links to other sites are listed, not followed.';
+  else line.textContent = `Connected sites: ${usable.length} ready` + (waiting.length ? `, ${waiting.length} not allowed yet (open the settings to allow)` : '') + '.';
+  return { usable, waiting };
 }
 
 // Runs inside the tab: which Confluence page or Jira issue is this?
@@ -150,6 +76,7 @@ function probePage() {
     title: issueKey ? document.title.replace(/\s*-\s*(Jira|JIRA).*$/, '') : (meta('ajs-page-title') || document.title.replace(/\s*-\s*Confluence.*$/, '')),
     running: !!window.__CONFLUENCE_EXPORT_RUNNING__,
     protocol: location.protocol,
+    origin: location.origin,
   };
 }
 
@@ -165,16 +92,15 @@ function explainInjectError(e, url) {
 }
 
 async function init() {
-  writeForm(await load());
-  document.querySelectorAll('input, select, textarea').forEach(el => el.addEventListener('change', () => {
-    syncEnabled();
-    showProblems(toCfg(readForm()).problems);
-    save();
-  }));
-  $('reset').addEventListener('click', async () => {
-    writeForm(DEFAULTS);
-    showProblems([]);
-    try { await chrome.storage.sync.set(DEFAULTS); } catch (_) {}
+  settings = await peLoadSettings();
+  sites = await peLoadSites();
+  writeQuick(settings);
+  for (const k of QUICK) $(k).addEventListener('change', async () => {
+    settings = readQuick();
+    await peSaveSettings(settings);
+  });
+  $('openSettings').addEventListener('click', () => {
+    try { chrome.runtime.openOptionsPage(); } catch (_) { window.open('options.html'); }
   });
 
   let tab;
@@ -182,6 +108,7 @@ async function init() {
   catch (e) { $('pageStatus').textContent = 'Could not find the current tab.'; return; }
   tabId = tab && tab.id;
   if (tabId == null) { $('pageStatus').textContent = 'Could not find the current tab.'; return; }
+  try { tabOrigin = new URL(tab.url || '').origin; } catch (_) { tabOrigin = ''; }
 
   let info = null;
   try {
@@ -189,8 +116,11 @@ async function init() {
     info = res && res.result;
   } catch (e) {
     $('pageStatus').textContent = explainInjectError(e, tab.url);
+    await describeSites();
     return;
   }
+  if (info && info.origin) tabOrigin = info.origin;
+  await describeSites();
   if (!info || !info.kind) {
     $('pageStatus').textContent = 'No Confluence page or Jira issue found in this tab. Open a page or an issue (not a search, board, dashboard or space home) and try again.';
     return;
@@ -232,13 +162,17 @@ chrome.runtime.onMessage.addListener((msg, sender) => {
 });
 
 $('export').addEventListener('click', async () => {
-  const { cfg, problems } = toCfg(readForm());
+  settings = readQuick();
+  const { cfg, problems } = peToCfg(settings, sites);
   showProblems(problems);
   if (problems.length) return;
+  const { usable, waiting } = await describeSites();
+  cfg.connectedSites = usable.map(s => ({ type: s.type, url: s.url }));
+  cfg.pendingSites = waiting.map(s => ({ type: s.type, url: s.url }));
   setRunning(true);
   $('log').textContent = '';
   setResult('Exporting… you can close this popup; progress also shows on the page.');
-  await save();
+  await peSaveSettings(settings);
   try {
     await chrome.scripting.executeScript({ target: { tabId }, func: c => { window.__CONFLUENCE_EXPORT_CFG__ = c; }, args: [cfg] });
     await chrome.scripting.executeScript({ target: { tabId }, files: ['page-export.js'] });

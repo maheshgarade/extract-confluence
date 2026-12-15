@@ -30,7 +30,10 @@ Open a page or an issue, click Export, and get:
   every linked page or issue that was NOT exported, with the reason
 
 Linked items are followed to the depth you choose (default: the item plus what
-it links to). Pages pulled in by "include page" macros are always exported. The
+it links to). Pages pulled in by "include page" macros are always exported.
+Connect your other Confluence and Jira sites, and a Jira epic comes out together
+with its design pages from Confluence, in one zip, using your normal login on
+each site. The
 file is named after the page or issue, with date and time, so repeated exports
 never overwrite each other.
 
@@ -51,8 +54,9 @@ How it works:
 • Nothing leaves your computer: no servers, no analytics, no tracking. The file
   goes to your Downloads folder.
 • Settings: link depth, children, linked items, included pages, files, comments,
-  history, spaces and projects, size and item limits, title patterns to skip,
-  request pace. Shortcut: Alt+Shift+E.
+  history, spaces and projects, connected sites, size and item limits, title
+  patterns to skip, request pace. Share one setup with your team as a settings
+  file. Shortcut: Alt+Shift+E.
 
 Not affiliated with or endorsed by Atlassian. Confluence and Jira are trademarks
 of Atlassian.
@@ -68,10 +72,16 @@ from it, to a zip file on the user's computer.
   user clicks the extension, and only that tab.
 - **scripting:** to run the exporter in that tab, so it can call the site's own
   REST API with the user's existing session and save the file.
-- **storage:** to remember the user's export settings.
+- **storage:** to remember the user's export settings and connected sites.
+- **Optional host permissions (requested per site, at runtime):** only for the
+  Confluence or Jira sites the user adds under "Connected sites" and allows in
+  Chrome's prompt. The background script uses them to read (GET) pages and files
+  linked from the exported item, because a page cannot read another site itself.
+  Nothing is granted at install, and no site is read unless the user added and
+  allowed it.
 
-No host permissions are requested. The extension works on any Confluence or Jira
-site only through activeTab, after the user clicks it.
+No host permissions are granted at install. The start page is read through
+activeTab, after the user clicks the extension.
 
 ## Remote code
 

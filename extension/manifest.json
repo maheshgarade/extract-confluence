@@ -2,14 +2,21 @@
   "manifest_version": 3,
   "name": "Page Export for Confluence and Jira",
   "short_name": "Page Export",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "Export a Confluence page or Jira issue, with linked items, as one AI-ready zip: Markdown, source, files, comments.",
-  "minimum_chrome_version": "105",
+  "minimum_chrome_version": "116",
   "permissions": [
     "activeTab",
     "scripting",
     "storage"
   ],
+  "optional_host_permissions": [
+    "https://*/*",
+    "http://*/*"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
   "action": {
     "default_title": "Export this Confluence page or Jira issue",
     "default_popup": "popup.html",
@@ -19,6 +26,10 @@
       "48": "icons/icon48.png",
       "128": "icons/icon128.png"
     }
+  },
+  "options_ui": {
+    "page": "options.html",
+    "open_in_tab": true
   },
   "icons": {
     "16": "icons/icon16.png",

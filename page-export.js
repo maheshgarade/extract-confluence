@@ -23,7 +23,7 @@
 (async () => {
 'use strict';
 
-const VERSION = '2.0.0';
+const VERSION = '2.1.0';
 
 // ─────────────────────────────────────────────────────────────────────────
 // SETTINGS — the extension passes the user's choices in; these are defaults
@@ -45,6 +45,14 @@ const CFG = {
   extraSpaces:    [],     // Confluence: space keys allowed anyway
   sameProjectOnly: false, // Jira: skip linked issues in other projects
   extraProjects:  [],     // Jira: project keys allowed anyway
+  followFieldKeys: false, // Jira: follow issue keys found in custom fields (often another Jira)
+
+  // Connected sites: other Confluence / Jira sites whose links are followed,
+  // with your browser login on that site. Needs the browser extension (it
+  // fetches them for the page) and your permission per site.
+  //   [{ type: 'confluence' | 'jira', url: 'https://wiki.example.com' }]
+  connectedSites: [],
+  pendingSites:   [],     // configured but not allowed yet: links are listed, not followed
 
   maxPageTokens:  25000,  // skip LINKED pages bigger than this (0 = no limit); never the start page
   excludeTitles:  ['\\[Deprecated\\]'],  // regex, case-insensitive, on page titles / issue summaries
@@ -65,6 +73,7 @@ const CFG = {
   //   'none'       -> no files (the manifest still lists them).
   attachments:    'referenced',
   maxFileBytes:   25 * 1024 * 1024,   // skip one file bigger than this
+  maxCrossSiteFileBytes: 40 * 1024 * 1024, // files from connected sites (message size limit)
   maxTotalBytes:  500 * 1024 * 1024,  // stop downloading files past this total
   includeComments: true,              // page / inline / issue comments, with replies
   includeHistory: false,              // Jira change history
@@ -162,7 +171,9 @@ const isCancelled = () => !!window.__PAGE_EXPORT_CANCEL__;
 function reasonOf(e) {
   if (e instanceof Cancelled) return 'cancelled';
   const s = e && e.status;
-  if (s === 'login' || s === 401 || s === 403) return 'no-access';
+  if (s === 'login') return 'login-needed';
+  if (s === 'site-access') return 'site-access-not-granted';
+  if (s === 401 || s === 403) return 'no-access';
   if (s === 404 || s === 410) return 'not-found';
   if (s === 413) return 'too-large';
   if (s === 0) return 'network';
@@ -174,7 +185,8 @@ try {
 // ─────────────────────────────────────────────────────────────────────────
 // Which site, which page
 // ─────────────────────────────────────────────────────────────────────────
-const origin = (TEST && TEST.origin) || location.origin;
+const TAB_ORIGIN = (TEST && TEST.origin) || location.origin;
+let origin = TAB_ORIGIN;          // site being read right now (switches with useSite)
 const meta = n => { const m = document.querySelector(`meta[name="${n}"]`); return m ? m.content || '' : ''; };
 const KEY_RE = /([A-Z][A-Z0-9_]{0,29}-\d+)/i;
 
@@ -216,7 +228,51 @@ if (!target) {
   return;
 }
 const KIND = target.kind;
-const base = origin + contextPath(KIND);
+const siteLabel = u => u.host.replace(/[^A-Za-z0-9.-]/g, '_');
+const ROOT_SITE = { kind: KIND, origin: TAB_ORIGIN, base: TAB_ORIGIN + contextPath(KIND), root: true, label: siteLabel(new URL(TAB_ORIGIN)) };
+let SITE = ROOT_SITE;
+let base = ROOT_SITE.base;
+function useSite(site) { SITE = site; origin = site.origin; base = site.base; }
+
+// Sites this export may read: the tab's site, connected sites, and on
+// Atlassian Cloud the Jira / Confluence that share the tab's address.
+const SITES = [ROOT_SITE];
+const PENDING_SITES = [];
+const CAN_PROXY = IN_EXTENSION || !!(TEST && TEST.proxy);
+function parseSite(s) {
+  let u;
+  try { u = new URL(String(s.url || '')); } catch (_) { return null; }
+  if (!/^https?:$/.test(u.protocol) || !['confluence', 'jira'].includes(s.type)) return null;
+  return { kind: s.type, origin: u.origin, base: (u.origin + u.pathname).replace(/\/+$/, ''), root: false, label: siteLabel(u) };
+}
+const addSite = (list, site) => { if (site && !SITES.concat(PENDING_SITES).some(x => x.kind === site.kind && x.base === site.base)) list.push(site); };
+if (/\.atlassian\.net$/i.test(new URL(TAB_ORIGIN).hostname)) {
+  addSite(SITES, KIND === 'jira'
+    ? { kind: 'confluence', origin: TAB_ORIGIN, base: TAB_ORIGIN + '/wiki', root: false, label: siteLabel(new URL(TAB_ORIGIN)) + '-wiki', auto: true }
+    : { kind: 'jira', origin: TAB_ORIGIN, base: TAB_ORIGIN, root: false, label: siteLabel(new URL(TAB_ORIGIN)) + '-jira', auto: true });
+}
+for (const s of CFG.connectedSites || []) {
+  const site = parseSite(s);
+  if (!site) continue;
+  if (site.origin !== TAB_ORIGIN && !CAN_PROXY) { addSite(PENDING_SITES, site); continue; }
+  addSite(SITES, site);
+}
+for (const s of CFG.pendingSites || []) addSite(PENDING_SITES, parseSite(s));
+function siteIn(list, url, kind) {
+  let u;
+  try { u = new URL(url, origin + '/'); } catch (_) { return null; }
+  const full = u.origin + u.pathname;
+  let best = null;
+  for (const x of list) {
+    if (kind && x.kind !== kind) continue;
+    if (u.origin !== x.origin || !(full === x.base || full.startsWith(x.base + '/') || x.base === x.origin)) continue;
+    if (!best || x.base.length > best.base.length) best = x;
+  }
+  return best;
+}
+const siteFor = (url, kind) => siteIn(SITES, url, kind);
+const pendingFor = (url, kind) => siteIn(PENDING_SITES, url, kind);
+const deadSites = new Set();      // connected sites where the login was refused
 const capi = p => `${base}/rest/api${p}`;            // Confluence REST v1
 const japi = p => `${base}/rest/api/2${p}`;          // Jira REST v2 (Cloud and DC)
 
@@ -236,6 +292,46 @@ function retryAfterMs(res) {
 }
 let requestCount = 0;
 
+function b64ToBytes(b64) {
+  const bin = atob(b64 || '');
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
+}
+// Other sites: the browser blocks a page from reading them, so the extension's
+// background script fetches them (GET only, only sites the user allowed).
+function proxyFetch(msg, signal) {
+  if (TEST && TEST.proxy) return TEST.proxy(msg);
+  if (!IN_EXTENSION) return Promise.resolve({ error: 'no-extension' });
+  return new Promise(resolve => {
+    let done = false;
+    const finish = v => { if (!done) { done = true; resolve(v); } };
+    if (signal) signal.addEventListener('abort', () => finish({ error: 'timeout' }));
+    try {
+      chrome.runtime.sendMessage({ source: 'page-export', type: 'pe-fetch', ...msg }, resp => {
+        const err = chrome.runtime.lastError;
+        finish(err ? { error: 'extension: ' + err.message } : (resp || { error: 'no answer from the extension' }));
+      });
+    } catch (e) { finish({ error: 'extension: ' + ((e && e.message) || e) }); }
+  });
+}
+async function doFetch(url, { binary, headers, signal }) {
+  if (new URL(url).origin === TAB_ORIGIN) {
+    const res = await fetch(url, { credentials: 'same-origin', signal, headers });
+    return { status: res.status, ok: res.ok, redirected: res.redirected, url: res.url, headers: res.headers,
+             text: () => res.text(), bytes: async () => new Uint8Array(await res.arrayBuffer()) };
+  }
+  const r = await proxyFetch({ url, binary, headers, timeoutMs: CFG.timeoutMs, maxBytes: CFG.maxCrossSiteFileBytes }, signal);
+  if (r.error === 'timeout') { const e = new Error('timeout'); e.name = 'AbortError'; throw e; }
+  if (r.error === 'no-permission') throw new ExportError('site-access', url, 'this site is not allowed yet: allow it in the extension settings');
+  if (r.error === 'no-extension') throw new ExportError('site-access', url, 'other sites can only be read by the browser extension');
+  if (r.error === 'too-large') throw new ExportError(413, url, `${r.size || 'the'} bytes, over the size limit for files from other sites`);
+  if (r.error === 'bad-url') throw new ExportError(400, url, 'not a web address');
+  if (r.error) throw new Error(r.error);
+  return { status: r.status, ok: r.ok, redirected: r.redirected, url: r.url, headers: new Headers(r.headers || {}),
+           text: async () => (r.binary ? '' : r.body || ''), bytes: async () => (r.binary ? b64ToBytes(r.body) : new TextEncoder().encode(r.body || '')) };
+}
+
 async function request(url, { binary = false, headers = {} } = {}) {
   for (let attempt = 0; ; attempt++) {
     // Cancel stops the crawl, but the start page is always finished first, so a
@@ -246,13 +342,14 @@ async function request(url, { binary = false, headers = {} } = {}) {
     let res;
     try {
       requestCount++;
-      res = await fetch(url, {
-        credentials: 'same-origin',
+      res = await doFetch(url, {
+        binary,
         signal: ctrl.signal,
         headers: binary ? headers : { Accept: 'application/json', 'X-Atlassian-Token': 'no-check', ...headers },
       });
     } catch (e) {
       clearTimeout(timer);
+      if (e instanceof ExportError) throw e;
       const msg = e && e.name === 'AbortError' ? `timed out after ${Math.round(CFG.timeoutMs / 1000)}s`
                                                : `network error (${(e && e.message) || e})`;
       if (attempt < CFG.retries) { warn(`${msg}, retrying`); await sleep(backoff(attempt)); continue; }
@@ -283,7 +380,7 @@ async function request(url, { binary = false, headers = {} } = {}) {
       if (binary) {
         const len = Number(res.headers.get('content-length') || 0);
         if (CFG.maxFileBytes && len > CFG.maxFileBytes) throw new ExportError(413, url, `${len} bytes, over the file size limit`);
-        const bytes = new Uint8Array(await res.arrayBuffer());
+        const bytes = await res.bytes();
         if (CFG.maxFileBytes && bytes.length > CFG.maxFileBytes) throw new ExportError(413, url, `${bytes.length} bytes, over the file size limit`);
         const type = res.headers.get('content-type') || '';
         if (/text\/html/i.test(type) && LOGIN_RE.test(new TextDecoder().decode(bytes.slice(0, 2000)))) {
@@ -652,7 +749,8 @@ function toMd(node, st) {
         }
       }
       // Jira issues on this site
-      const issueKey = el.getAttribute('data-issue-key') || (local ? (href.match(new RegExp('/browse/' + KEY_RE.source, 'i')) || [])[1] : null);
+      const issueKey = SITE.kind !== 'jira' ? null
+        : el.getAttribute('data-issue-key') || (local ? (href.match(new RegExp('/browse/' + KEY_RE.source, 'i')) || [])[1] : null);
       if (issueKey) {
         R.mentions.push(issueKey.toUpperCase());
         return `[${text || issueKey}](pe-issue://${issueKey.toUpperCase()})`;
@@ -660,10 +758,12 @@ function toMd(node, st) {
       // Confluence pages on this site
       const rid = el.getAttribute('data-linked-resource-id');
       let pid = null;
-      if (rid && (!rtype || rtype === 'page')) pid = rid;
-      if (!pid && local) pid = (href.match(/\/pages\/(\d+)/) || href.match(/pageId=(\d+)/) || [])[1] || null;
+      if (SITE.kind === 'confluence') {
+        if (rid && (!rtype || rtype === 'page')) pid = rid;
+        if (!pid && local) pid = (href.match(/\/pages\/(\d+)/) || href.match(/pageId=(\d+)/) || [])[1] || null;
+      }
       if (pid) return `[${text}](pe-page://${pid})`;
-      const disp = local ? href.match(/\/display\/([^/?#]+)\/([^?#]*)/) : null;
+      const disp = local && SITE.kind === 'confluence' ? href.match(/\/display\/([^/?#]+)\/([^?#]*)/) : null;
       if (disp && (!rtype || rtype === 'page')) {
         const space = safeDecode(disp[1]);
         const title = safeDecode(disp[2].replace(/\+/g, ' '));
@@ -673,7 +773,7 @@ function toMd(node, st) {
         }
       }
       if (!href || href.startsWith('#') || /^javascript:/i.test(href)) return text;
-      if (/^https?:/i.test(abs) && !abs.startsWith(origin)) R.externalLinks.push({ href: abs, text });
+      if (/^https?:/i.test(abs)) R.externalLinks.push({ href: abs, text });
       return text ? `[${text}](${abs})` : '';
     }
     default:
@@ -719,7 +819,6 @@ function extractDirectPageIds(rootEl) {
 function classifyCrossSite(href) {
   let u;
   try { u = new URL(href); } catch (_) { return null; }
-  if (u.origin === origin) return null;
   const p = u.pathname + u.search;
   const key = (p.match(new RegExp('/browse/' + KEY_RE.source, 'i')) || [])[1];
   if (key) return { kind: 'jira', key: key.toUpperCase(), site: u.origin, url: u.href };
@@ -739,10 +838,10 @@ const crossSite = new Map();        // url -> cross-site link
 const warnings = [];
 let failures = 0, oversized = 0, capHit = false, cancelled = false, titleCapHit = false;
 const noteUnfollowed = (key, rec) => { if (!unfollowed.has(key)) unfollowed.set(key, rec); };
-const noteCrossSite = (link, from) => {
-  const c = classifyCrossSite(link);
-  if (c && !crossSite.has(c.url)) crossSite.set(c.url, { ...c, from });
-};
+// keys and notes carry the site, so the same id on two sites never collides
+const dkeyFor = (kind, site, id) => `${kind === 'jira' ? 'j' : 'c'}:${site.base}|${id}`;
+const dkey = (kind, id) => dkeyFor(kind, SITE, id);
+const uf = (id, rec) => noteUnfollowed(`${SITE.base}|${rec.kind}|${id}`, SITE.root ? rec : { ...rec, site: SITE.base });
 const EXCLUDE_RE = [];
 for (const p of CFG.excludeTitles || []) {
   try { EXCLUDE_RE.push(new RegExp(p, 'i')); }
@@ -786,7 +885,8 @@ async function sha256(bytes) {
   } catch (_) { return null; }
 }
 
-async function downloadFile(ref, folder) {
+async function downloadFile(ref, folderName) {
+  const folder = SITE.root ? folderName : `${SITE.label}_${folderName}`;
   if (ref.external) return { url: ref.external, missing: 'other-site' };
   if (!ref.url) return { filename: ref.filename, missing: 'no-download-link' };
   if (fileCache.has(ref.url)) return fileCache.get(ref.url);
@@ -821,7 +921,7 @@ const relFile = e => `../${e.file.split('/').map(encodeURIComponent).join('/')}`
 const titleCache = new Map();
 let resolutions = 0;
 async function resolveTitle(space, title) {
-  const key = `${space}|${title}`;
+  const key = `${base}|${space}|${title}`;
   if (titleCache.has(key)) return titleCache.get(key);
   if (!CFG.resolveTitleLinks) return null;
   if (resolutions >= CFG.maxResolutions) { titleCapHit = true; return undefined; }
@@ -963,193 +1063,229 @@ async function fetchConfluenceComments(id, space) {
   });
 }
 
-async function crawlConfluence(rootId) {
-  const queue = [{ id: String(rootId), depth: 0, via: 'root', from: null }];
-  let allowedSpaces = null;
-  while (queue.length) {
-    if (isCancelled()) { cancelled = true; break; }
-    if (docs.size >= CFG.maxPages) { capHit = true; break; }
-    const item = queue.shift();
-    const { id, depth, via, from } = item;
-    if (docs.has('c:' + id)) continue;
-    const isRoot = via === 'root';
-    const isInclude = via === 'include';
-    try {
-      const raw = await fetchConfluencePage(id, isRoot);
-      const spaceKey = raw.space && raw.space.key;
-      if (allowedSpaces === null) {
-        allowedSpaces = CFG.sameSpaceOnly ? new Set([spaceKey, ...(CFG.extraSpaces || [])].filter(Boolean)) : null;
-      }
-      if (!isRoot && !isInclude && allowedSpaces && spaceKey && !allowedSpaces.has(spaceKey)) {
-        log(`skip "${raw.title}" (space ${spaceKey} not in scope)`);
-        noteUnfollowed(id, { kind: 'confluence', id, title: raw.title, space: spaceKey, from, via, reason: 'other-space' });
-        continue;
-      }
-      if (!isRoot && !isInclude && EXCLUDE_RE.some(re => re.test(raw.title))) {
-        noteUnfollowed(id, { kind: 'confluence', id, title: raw.title, space: spaceKey, from, via, reason: 'excluded-title' });
-        continue;
-      }
+// One queue for every site and kind. Item:
+// { kind, site, id | key | (space, title), depth, via, from, fromSite, text, altSites }
+let allowedSpaces = null;
+const allowedProjects = new Set([KIND === 'jira' ? target.key.split('-')[0] : null, ...(CFG.extraProjects || [])]
+  .filter(Boolean).map(x => String(x).toUpperCase()));
+const itemId = it => (it.kind === 'jira' ? it.key : (it.id || `${it.space}|${it.title}`));
+function enqueue(q, it, front = false) {
+  if (!it.site) return;
+  const id = itemId(it);
+  if (docs.has(dkeyFor(it.kind, it.site, id))) return;
+  if (q.some(x => x.kind === it.kind && x.site === it.site && itemId(x) === id)) return;
+  if (front) q.unshift(it); else q.push(it);
+}
+const fromRef = id => (SITE.root ? { from: id } : { from: id, fromSite: SITE.base });
 
-      const viewHtml = (raw.body && raw.body.view && raw.body.view.value) || '';
-      const storage = (raw.body && raw.body.storage && raw.body.storage.value) || '';
-      const r = renderMd(viewHtml || storage, id, spaceKey);
-      let markdown = r.markdown;
-
-      if (!isRoot && !isInclude && CFG.maxPageTokens && markdown.length / 4 > CFG.maxPageTokens) {
-        log(`skip "${raw.title}" (~${Math.round(markdown.length / 4).toLocaleString()} tokens, over the size limit)`);
-        oversized++;
-        noteUnfollowed(id, { kind: 'confluence', id, title: raw.title, space: spaceKey, from, via, reason: 'too-large',
-                             detail: `~${Math.round(markdown.length / 4)} tokens` });
-        continue;
-      }
-
-      // Title-only links (Data Center): resolve when they will be followed
-      const titleRefs = [];
-      const resolvedIds = new Map();
-      const seenKeys = new Set();
-      for (const l of r.titleLinks) {
-        const key = `${l.space}|${l.title}`;
-        if (seenKeys.has(key)) continue;
-        seenKeys.add(key);
-        let rid = null, status = 'not-attempted';
-        if (CFG.followLinks && depth < CFG.depth) {
-          rid = await resolveTitle(l.space, l.title);
-          status = rid ? 'resolved' : (rid === undefined ? 'title-lookup-cap' : 'title-not-found');
-          if (rid) resolvedIds.set(rid, l.text || l.title);
-        } else if (titleCache.get(key)) { rid = titleCache.get(key); status = 'resolved'; }
-        titleRefs.push({ ...l, id: rid || null, status });
-      }
-      markdown = markdown.replace(/\(pe-title:\/\/(\d+)\)/g, (m, i) => {
-        const l = r.titleLinks[Number(i)];
-        if (!l) return '()';
-        const rid = titleCache.get(`${l.space}|${l.title}`);
-        return rid ? `(pe-page://${rid})` : `(${l.href})`;
-      });
-
-      // Included pages: content, not references
-      const includes = CFG.followIncludes ? findIncludes(storage, spaceKey) : [];
-      const includeIds = [];
-      for (const inc of includes) {
-        const iid = await resolveTitle(inc.space, inc.title);
-        inc.id = iid || null;
-        if (iid) includeIds.push(iid);
-        else noteUnfollowed(`${inc.space}|${inc.title}`, { kind: 'confluence', title: inc.title, space: inc.space, from: id, via: 'include',
-                             reason: iid === undefined ? 'title-lookup-cap' : 'title-not-found' });
-      }
-
-      const linkMap = CFG.followLinks ? extractDirectPageIds(r.rootEl) : new Map();
-      const childRows = (raw.children && raw.children.page && raw.children.page.results) || [];
-      const childIds = childRows.map(c => String(c.id));
-      const childTitles = Object.fromEntries(childRows.map(c => [String(c.id), c.title]));
-      const ancestors = raw.ancestors || [];
-      const webui = raw._links && raw._links.webui;
-      const pageUrl = webui ? ((raw._links.base || base) + webui) : `${base}/pages/viewpage.action?pageId=${id}`;
-
-      // Files
-      let attachments = [];
-      if (raw._api !== 'page-in-tab') {
-        try { attachments = await fetchConfluenceAttachments(id); }
-        catch (e) { if (e instanceof Cancelled) throw e; warn(`could not list the attachments of "${raw.title}": ${e.message}`); }
-      }
-      const images = [], files = [], diagramFiles = [], extraFiles = [];
-      if (CFG.output === 'zip' && CFG.attachments !== 'none') {
-        for (const ref of r.imgRefs) images.push({ ...(await downloadFile(ref, ref.container || id)), alt: ref.alt });
-        for (const ref of r.fileRefs) files.push(await downloadFile(ref, ref.container || id));
-        for (const name of r.diagrams) {
-          const att = attachments.find(a => a.title === `${name}.png`)
-                   || attachments.find(a => a.title === name && /^image\//.test(a.mediaType));
-          if (att && att.download) diagramFiles.push({ name, ...(await downloadFile({ url: att.download, filename: att.title }, id)) });
-          else diagramFiles.push({ name, missing: 'no-preview-attachment' });
-        }
-        if (CFG.attachments === 'all') {
-          for (const a of attachments) if (a.download) extraFiles.push(await downloadFile({ url: a.download, filename: a.title }, id));
-        }
-      }
-      markdown = markdown
-        .replace(/!\[([^\]]*)\]\(pe-img:\/\/(\d+)\)/g, (m, alt, i) => {
-          const e = images[Number(i)];
-          if (e && e.file) return `![${alt}](${relFile(e)})`;
-          const ref = r.imgRefs[Number(i)] || {};
-          return `[image: ${alt}${ref.url || ref.external ? ' — ' + (ref.url || ref.external) : ''}]`;
-        })
-        .replace(/\(pe-file:\/\/(\d+)\)/g, (m, i) => {
-          const e = files[Number(i)];
-          const ref = r.fileRefs[Number(i)] || {};
-          return e && e.file ? `(${relFile(e)})` : `(${ref.url || ''})`;
-        })
-        .replace(/\[diagram: ([^\]]*)\]\(pe-diagram:\/\/(\d+)\)/g, (m, name, i) => {
-          const d = diagramFiles[Number(i)];
-          return d && d.file ? `![diagram: ${name}](${relFile(d)})` : `[diagram: ${name}]`;
-        });
-
-      let comments = [];
-      if (CFG.output === 'zip' && CFG.includeComments && raw._api !== 'page-in-tab') {
-        try { comments = await fetchConfluenceComments(id, spaceKey); }
-        catch (e) { if (e instanceof Cancelled) throw e; warn(`could not read the comments of "${raw.title}": ${e.message}`); }
-      }
-
-      for (const x of r.externalLinks) noteCrossSite(x.href, id);
-      const refIds = [...new Set([...linkMap.keys(), ...resolvedIds.keys()])].filter(l => !childIds.includes(l) && l !== id);
-
-      docs.set('c:' + id, {
-        kind: 'confluence', id, title: raw.title, space: spaceKey, url: pageUrl,
-        version: raw.version ? raw.version.number : null,
-        updated: raw.version ? raw.version.when : null,
-        createdBy: raw.history && raw.history.createdBy ? raw.history.createdBy.displayName : null,
-        parent: ancestors.length ? String(ancestors[ancestors.length - 1].id) : null,
-        breadcrumbs: ancestors.map(a => a.title).filter(Boolean),
-        depth, via, from, api: raw._api,
-        labels: ((raw.metadata && raw.metadata.labels && raw.metadata.labels.results) || []).map(l => l.name),
-        links: refIds,
-        linkText: Object.fromEntries([...linkMap, ...resolvedIds]),
-        children: childIds, childTitles, includes, titleRefs,
-        externalLinks: r.externalLinks, jiraKeys: [...new Set(r.mentions)],
-        images, files, diagramFiles, extraFiles, attachments, comments,
-        imageNames: [...new Set(r.pageImages)],
-        source: storage, viewHtml, markdown,
-      });
-      log(`[${docs.size}/${CFG.maxPages}] ${isInclude ? 'included' : 'depth ' + depth} · ${raw.title}` +
-          ` (${images.filter(i => i.file).length} images, ${comments.length} comments)`);
-
-      for (const next of includeIds) {
-        if (!docs.has('c:' + next) && !queue.some(q => q.id === next)) queue.unshift({ id: next, depth, via: 'include', from: id });
-      }
-      if (depth < CFG.depth) {
-        const push = (next, how, text) => { if (!docs.has('c:' + next) && !queue.some(q => q.id === next)) queue.push({ id: next, depth: depth + 1, via: how, from: id, text }); };
-        if (CFG.followChildren) for (const c of childIds) push(c, 'child', childTitles[c]);
-        for (const l of refIds) push(l, 'link', linkMap.get(l) || resolvedIds.get(l));
-      }
-    } catch (e) {
-      if (e instanceof Cancelled) { cancelled = true; break; }
-      if (isRoot || e.status === 'login') throw e;
-      failures++;
-      warn(`skipped page ${id}: ${e.message}`);
-      noteUnfollowed(id, { kind: 'confluence', id, text: item.text || null, from, via, reason: reasonOf(e), detail: e.message });
+/** A link to Confluence or Jira: follow it on a connected site, or record why not. */
+function routeCrossSite(url, fromId, depth, q, text) {
+  const c = classifyCrossSite(url);
+  if (!c) return;
+  const to = siteFor(c.url, c.kind);
+  if (to === SITE) return;                                  // same site: a normal link
+  const idPart = c.kind === 'jira' ? { key: c.key } : (c.id ? { id: c.id } : { space: c.space, title: c.title });
+  const idText = c.key || c.id || `${c.space}|${c.title}`;
+  if (to) {
+    if (!CFG.followLinks || depth >= CFG.depth) {
+      noteUnfollowed(`${to.base}|${c.kind}|${idText}`, { kind: c.kind, ...idPart, site: to.base, url: c.url, text: text || null,
+        ...fromRef(fromId), via: 'cross-site', reason: !CFG.followLinks ? 'links-off' : 'depth' });
+      return;
     }
-    await sleep(CFG.delayMs);
+    enqueue(q, { kind: c.kind, site: to, ...idPart, depth: depth + 1, via: 'cross-site', ...fromRef(fromId), text: text || null });
+    return;
   }
-  for (const q of queue) {
-    noteUnfollowed(q.id, { kind: 'confluence', id: q.id, text: q.text || null, from: q.from, via: q.via, reason: cancelled ? 'cancelled' : 'page-cap' });
+  const pend = pendingFor(c.url, c.kind);
+  if (pend) {
+    noteUnfollowed(`${pend.base}|${c.kind}|${idText}`, { kind: c.kind, ...idPart, site: pend.base, url: c.url, text: text || null,
+      ...fromRef(fromId), via: 'cross-site', reason: 'site-access-not-granted' });
+    return;
   }
-  // links seen but not exported
-  for (const p of docs.values()) {
-    if (p.kind !== 'confluence') continue;
-    for (const cid of p.children) {
-      if (!docs.has('c:' + cid)) noteUnfollowed(cid, { kind: 'confluence', id: cid, title: p.childTitles[cid] || null, from: p.id, via: 'child',
-        reason: !CFG.followChildren ? 'children-off' : (p.depth >= CFG.depth ? 'depth' : 'page-cap') });
+  if (!crossSite.has(c.url)) crossSite.set(c.url, { ...c, text: text || null, ...fromRef(fromId) });
+}
+
+/** An issue key with no address (Jira macro in Confluence, key in a custom field). */
+function routeIssueKey(key, fromId, depth, q, via) {
+  const others = SITES.filter(x => x.kind === 'jira' && x !== SITE);
+  const candidates = SITE.kind === 'jira' ? [SITE, ...others] : others;
+  const enabled = via === 'field-key' ? CFG.followFieldKeys : CFG.followLinks;
+  if (!candidates.length) {
+    const k = 'jira:' + key;
+    if (!crossSite.has(k)) crossSite.set(k, { kind: 'jira', key, site: null, ...fromRef(fromId), note: via === 'field-key' ? 'issue key in a field' : 'Jira issue macro' });
+    return;
+  }
+  if (!enabled || depth >= CFG.depth) {
+    if (via === 'field-key' && !enabled) return;            // off by default: listed in the issue, not as unfollowed
+    noteUnfollowed(`${candidates[0].base}|jira|${key}`, { kind: 'jira', key, site: candidates[0].root ? undefined : candidates[0].base,
+      ...fromRef(fromId), via, reason: !enabled ? 'links-off' : 'depth' });
+    return;
+  }
+  enqueue(q, { kind: 'jira', site: candidates[0], altSites: candidates.slice(1), key, depth: depth + 1, via, ...fromRef(fromId) });
+}
+
+async function processConfluence(item, queue) {
+  const { id, depth, via, from } = item;
+  const isRoot = via === 'root';
+  const isInclude = via === 'include';
+  const raw = await fetchConfluencePage(id, isRoot);
+  const spaceKey = raw.space && raw.space.key;
+  if (SITE.root && allowedSpaces === null && CFG.sameSpaceOnly) {
+    allowedSpaces = new Set([spaceKey, ...(CFG.extraSpaces || [])].filter(Boolean));
+  }
+  if (!isRoot && !isInclude && SITE.root && allowedSpaces && spaceKey && !allowedSpaces.has(spaceKey)) {
+    log(`skip "${raw.title}" (space ${spaceKey} not in scope)`);
+    uf(id, { kind: 'confluence', id, title: raw.title, space: spaceKey, from, via, reason: 'other-space' });
+    return;
+  }
+  if (!isRoot && !isInclude && EXCLUDE_RE.some(re => re.test(raw.title))) {
+    uf(id, { kind: 'confluence', id, title: raw.title, space: spaceKey, from, via, reason: 'excluded-title' });
+    return;
+  }
+
+  const viewHtml = (raw.body && raw.body.view && raw.body.view.value) || '';
+  const storage = (raw.body && raw.body.storage && raw.body.storage.value) || '';
+  const r = renderMd(viewHtml || storage, id, spaceKey);
+  let markdown = r.markdown;
+
+  if (!isRoot && !isInclude && CFG.maxPageTokens && markdown.length / 4 > CFG.maxPageTokens) {
+    log(`skip "${raw.title}" (~${Math.round(markdown.length / 4).toLocaleString()} tokens, over the size limit)`);
+    oversized++;
+    uf(id, { kind: 'confluence', id, title: raw.title, space: spaceKey, from, via, reason: 'too-large',
+             detail: `~${Math.round(markdown.length / 4)} tokens` });
+    return;
+  }
+
+  // Title-only links (Data Center): resolve when they will be followed
+  const titleRefs = [];
+  const resolvedIds = new Map();
+  const seenKeys = new Set();
+  for (const l of r.titleLinks) {
+    const key = `${l.space}|${l.title}`;
+    if (seenKeys.has(key)) continue;
+    seenKeys.add(key);
+    let rid = null, status = 'not-attempted';
+    if (CFG.followLinks && depth < CFG.depth) {
+      rid = await resolveTitle(l.space, l.title);
+      status = rid ? 'resolved' : (rid === undefined ? 'title-lookup-cap' : 'title-not-found');
+      if (rid) resolvedIds.set(rid, l.text || l.title);
+    } else if (titleCache.get(`${base}|${key}`)) { rid = titleCache.get(`${base}|${key}`); status = 'resolved'; }
+    titleRefs.push({ ...l, id: rid || null, status });
+  }
+  markdown = markdown.replace(/\(pe-title:\/\/(\d+)\)/g, (m, i) => {
+    const l = r.titleLinks[Number(i)];
+    if (!l) return '()';
+    const rid = titleCache.get(`${base}|${l.space}|${l.title}`);
+    return rid ? `(pe-page://${rid})` : `(${l.href})`;
+  });
+
+  // Included pages: content, not references
+  const includes = CFG.followIncludes ? findIncludes(storage, spaceKey) : [];
+  const includeIds = [];
+  for (const inc of includes) {
+    const iid = await resolveTitle(inc.space, inc.title);
+    inc.id = iid || null;
+    if (iid) includeIds.push(iid);
+    else uf(`${inc.space}|${inc.title}`, { kind: 'confluence', title: inc.title, space: inc.space, from: id, via: 'include',
+                                           reason: iid === undefined ? 'title-lookup-cap' : 'title-not-found' });
+  }
+
+  const linkMap = CFG.followLinks ? extractDirectPageIds(r.rootEl) : new Map();
+  const childRows = (raw.children && raw.children.page && raw.children.page.results) || [];
+  const childIds = childRows.map(c => String(c.id));
+  const childTitles = Object.fromEntries(childRows.map(c => [String(c.id), c.title]));
+  const ancestors = raw.ancestors || [];
+  const webui = raw._links && raw._links.webui;
+  const pageUrl = webui ? ((raw._links.base || base) + webui) : `${base}/pages/viewpage.action?pageId=${id}`;
+
+  // Files
+  let attachments = [];
+  if (raw._api !== 'page-in-tab') {
+    try { attachments = await fetchConfluenceAttachments(id); }
+    catch (e) { if (e instanceof Cancelled) throw e; warn(`could not list the attachments of "${raw.title}": ${e.message}`); }
+  }
+  const images = [], files = [], diagramFiles = [], extraFiles = [];
+  if (CFG.output === 'zip' && CFG.attachments !== 'none') {
+    for (const ref of r.imgRefs) images.push({ ...(await downloadFile(ref, ref.container || id)), alt: ref.alt });
+    for (const ref of r.fileRefs) files.push(await downloadFile(ref, ref.container || id));
+    for (const name of r.diagrams) {
+      const att = attachments.find(a => a.title === `${name}.png`)
+               || attachments.find(a => a.title === name && /^image\//.test(a.mediaType));
+      if (att && att.download) diagramFiles.push({ name, ...(await downloadFile({ url: att.download, filename: att.title }, id)) });
+      else diagramFiles.push({ name, missing: 'no-preview-attachment' });
     }
-    for (const lid of p.links) {
-      if (!docs.has('c:' + lid)) noteUnfollowed(lid, { kind: 'confluence', id: lid, text: p.linkText[lid] || null, from: p.id, via: 'link',
-        reason: p.depth >= CFG.depth ? 'depth' : 'page-cap' });
+    if (CFG.attachments === 'all') {
+      for (const a of attachments) if (a.download) extraFiles.push(await downloadFile({ url: a.download, filename: a.title }, id));
     }
-    for (const t of p.titleRefs) {
-      if (t.id && docs.has('c:' + t.id)) continue;
-      noteUnfollowed(t.id || `${t.space}|${t.title}`, { kind: 'confluence', id: t.id, title: t.title, space: t.space, href: t.href, from: p.id, via: 'link',
-        reason: t.status === 'not-attempted' ? (!CFG.followLinks ? 'links-off' : 'depth') : (t.status === 'resolved' ? 'page-cap' : t.status) });
-    }
-    for (const k of p.jiraKeys) {
-      if (!crossSite.has('jira:' + k)) crossSite.set('jira:' + k, { kind: 'jira', key: k, site: null, from: p.id, note: 'Jira issue macro' });
-    }
+  }
+  markdown = markdown
+    .replace(/!\[([^\]]*)\]\(pe-img:\/\/(\d+)\)/g, (m, alt, i) => {
+      const e = images[Number(i)];
+      if (e && e.file) return `![${alt}](${relFile(e)})`;
+      const ref = r.imgRefs[Number(i)] || {};
+      return `[image: ${alt}${ref.url || ref.external ? ' — ' + (ref.url || ref.external) : ''}]`;
+    })
+    .replace(/\(pe-file:\/\/(\d+)\)/g, (m, i) => {
+      const e = files[Number(i)];
+      const ref = r.fileRefs[Number(i)] || {};
+      return e && e.file ? `(${relFile(e)})` : `(${ref.url || ''})`;
+    })
+    .replace(/\[diagram: ([^\]]*)\]\(pe-diagram:\/\/(\d+)\)/g, (m, name, i) => {
+      const d = diagramFiles[Number(i)];
+      return d && d.file ? `![diagram: ${name}](${relFile(d)})` : `[diagram: ${name}]`;
+    });
+
+  let comments = [];
+  if (CFG.output === 'zip' && CFG.includeComments && raw._api !== 'page-in-tab') {
+    try { comments = await fetchConfluenceComments(id, spaceKey); }
+    catch (e) { if (e instanceof Cancelled) throw e; warn(`could not read the comments of "${raw.title}": ${e.message}`); }
+  }
+
+  const refIds = [...new Set([...linkMap.keys(), ...resolvedIds.keys()])].filter(l => !childIds.includes(l) && l !== id);
+  const jiraKeys = [...new Set(r.mentions)];
+
+  docs.set(dkey('confluence', id), {
+    kind: 'confluence', site: SITE, id, title: raw.title, space: spaceKey, url: pageUrl,
+    version: raw.version ? raw.version.number : null,
+    updated: raw.version ? raw.version.when : null,
+    createdBy: raw.history && raw.history.createdBy ? raw.history.createdBy.displayName : null,
+    parent: ancestors.length ? String(ancestors[ancestors.length - 1].id) : null,
+    breadcrumbs: ancestors.map(a => a.title).filter(Boolean),
+    depth, via, from, fromSite: item.fromSite || null, api: raw._api,
+    labels: ((raw.metadata && raw.metadata.labels && raw.metadata.labels.results) || []).map(l => l.name),
+    links: refIds,
+    linkText: Object.fromEntries([...linkMap, ...resolvedIds]),
+    children: childIds, childTitles, includes, titleRefs,
+    externalLinks: r.externalLinks.filter(x => !siteFor(x.href, 'confluence') || siteFor(x.href, 'confluence') !== SITE), jiraKeys,
+    images, files, diagramFiles, extraFiles, attachments, comments,
+    imageNames: [...new Set(r.pageImages)],
+    source: storage, viewHtml, markdown,
+  });
+  log(`[${docs.size}/${CFG.maxPages}] ${isInclude ? 'included' : 'depth ' + depth}${SITE.root ? '' : ' · ' + SITE.label} · ${raw.title}` +
+      ` (${images.filter(i => i.file).length} images, ${comments.length} comments)`);
+
+  for (const next of includeIds) enqueue(queue, { kind: 'confluence', site: SITE, id: next, depth, via: 'include', from: id }, true);
+  if (depth < CFG.depth) {
+    if (CFG.followChildren) for (const c of childIds) enqueue(queue, { kind: 'confluence', site: SITE, id: c, depth: depth + 1, via: 'child', from: id, text: childTitles[c] });
+    for (const l of refIds) enqueue(queue, { kind: 'confluence', site: SITE, id: l, depth: depth + 1, via: 'link', from: id, text: linkMap.get(l) || resolvedIds.get(l) });
+  }
+  for (const x of r.externalLinks) routeCrossSite(x.href, id, depth, queue, x.text);
+  for (const k of jiraKeys) routeIssueKey(k, id, depth, queue, 'jira-macro');
+}
+
+// Links seen on an exported page but not exported themselves
+function sweepConfluence(p) {
+  for (const cid of p.children) {
+    if (!docs.has(dkey('confluence', cid))) uf(cid, { kind: 'confluence', id: cid, title: p.childTitles[cid] || null, from: p.id, via: 'child',
+      reason: !CFG.followChildren ? 'children-off' : (p.depth >= CFG.depth ? 'depth' : 'page-cap') });
+  }
+  for (const lid of p.links) {
+    if (!docs.has(dkey('confluence', lid))) uf(lid, { kind: 'confluence', id: lid, text: p.linkText[lid] || null, from: p.id, via: 'link',
+      reason: p.depth >= CFG.depth ? 'depth' : 'page-cap' });
+  }
+  for (const t of p.titleRefs) {
+    if (t.id && docs.has(dkey('confluence', t.id))) continue;
+    uf(t.id || `${t.space}|${t.title}`, { kind: 'confluence', id: t.id, title: t.title, space: t.space, href: t.href, from: p.id, via: 'link',
+      reason: t.status === 'not-attempted' ? (!CFG.followLinks ? 'links-off' : 'depth') : (t.status === 'resolved' ? 'page-cap' : t.status) });
   }
 }
 
@@ -1274,237 +1410,280 @@ function fmtValue(v) {
 }
 const cell = s => String(s).replace(/\|/g, '\\|').replace(/\s*\n\s*/g, ' ').trim();
 
-async function crawlJira(rootKey, portal) {
-  const rootProject = rootKey.split('-')[0];
-  const allowedProjects = new Set([rootProject, ...(CFG.extraProjects || [])].map(s => String(s).toUpperCase()));
-  const queue = [{ key: rootKey, depth: 0, via: 'root', from: null }];
+async function processJira(item, queue) {
+  const { key, depth, via, from } = item;
+  const isRoot = via === 'root';
+  if (!isRoot && SITE.root && CFG.sameProjectOnly && !allowedProjects.has(key.split('-')[0])) {
+    uf(key, { kind: 'jira', key, from, via, reason: 'other-project' });
+    return;
+  }
+  let issue = null, pr = null;
+  try { issue = await fetchIssue(key); }
+  catch (e) {
+    if (e instanceof Cancelled || e.status === 'login') throw e;
+    if (isRoot && (item.portal || e.status === 403 || e.status === 404 || e.status === 401)) {
+      try { pr = await fetchPortalRequest(key); warn('no agent access to this issue, exported it as a portal request'); }
+      catch (e2) { if (e2 instanceof Cancelled) throw e2; throw e; }
+    } else throw e;
+  }
+  const f = issue ? issue.fields : pr.fields;
+  const summary = f.summary || key;
+  if (!isRoot && EXCLUDE_RE.some(re => re.test(summary))) {
+    uf(key, { kind: 'jira', key, title: summary, from, via, reason: 'excluded-title' });
+    return;
+  }
+  const names = (issue && issue.names) || {};
+  const rf = (issue && issue.renderedFields) || {};
+
+  // Text sections: description, environment, rich-text custom fields
+  const sections = [];
+  const renders = [];
+  const addSection = (title, html, rawText) => {
+    if (html) {
+      const r = renderMd(html, key);
+      renders.push(r);
+      sections.push({ title, r, markdown: r.markdown });
+    } else if (rawText) {
+      sections.push({ title, markdown: String(rawText) });
+    }
+  };
+  if (issue) {
+    addSection('Description', rf.description, f.description);
+    for (const [fid, html] of Object.entries(rf)) {
+      if (['description', 'comment', 'environment', 'worklog', 'attachment'].includes(fid)) continue;
+      if (typeof html !== 'string' || !html.trim() || typeof f[fid] !== 'string') continue;
+      addSection(names[fid] || fid, html, f[fid]);
+    }
+    addSection('Environment', rf.environment, f.environment);
+  } else {
+    for (const fv of pr.fieldValues) {
+      if (fv.fieldId === 'summary') continue;
+      const html = fv.renderedValue && fv.renderedValue.html;
+      if (html || (typeof fv.value === 'string' && fv.value.length > 80)) addSection(fv.label || fv.fieldId, html, fv.value);
+    }
+  }
+  const richFieldIds = new Set(Object.keys(rf).filter(fid => typeof rf[fid] === 'string' && rf[fid].trim() && typeof f[fid] === 'string'));
+
+  // Details table
+  const details = [];
+  if (issue) {
+    for (const [fid, v] of Object.entries(f)) {
+      if (SKIP_FIELDS.has(fid) || richFieldIds.has(fid)) continue;
+      const s = fmtValue(v);
+      if (s) details.push([names[fid] || fid, s, fid]);
+    }
+  } else {
+    details.push(['Request type', fmtValue(f.issuetype)], ['Status', fmtValue(f.status)], ['Created', fmtValue(f.created)], ['Reporter', fmtValue(f.reporter)]);
+    for (const fv of pr.fieldValues) {
+      if (fv.fieldId === 'summary' || (fv.renderedValue && fv.renderedValue.html) || (typeof fv.value === 'string' && fv.value.length > 80)) continue;
+      const s = fmtValue(fv.value);
+      if (s) details.push([fv.label || fv.fieldId, s, fv.fieldId]);
+    }
+  }
+  // Issue keys mentioned in custom fields (often links to another Jira)
+  const mentioned = new Set();
+  if (issue) {
+    for (const [fid, v] of Object.entries(f)) {
+      if (!fid.startsWith('customfield_') || v === null) continue;
+      const txt = typeof v === 'string' ? v : JSON.stringify(v);
+      for (const m of txt.matchAll(new RegExp('\\b' + KEY_RE.source + '\\b', 'g'))) if (m[1] !== key) mentioned.add(m[1]);
+    }
+  }
+
+  // Relations
+  const subtasks = ((f.subtasks) || []).map(s => ({ key: s.key, summary: s.fields && s.fields.summary, status: s.fields && s.fields.status && s.fields.status.name }));
+  const children = new Map(subtasks.map(s => [s.key, s.summary]));
+  const isEpic = /epic/i.test((f.issuetype && f.issuetype.name) || '') || (f.issuetype && f.issuetype.hierarchyLevel === 1);
+  if (issue && CFG.followChildren && depth < CFG.depth) {
+    const limit = CFG.maxPages;
+    const viaParent = await jqlKeys(`parent = "${key}" ORDER BY key`, limit).catch(e => { if (e instanceof Cancelled) throw e; warn(`child search for ${key} failed: ${e.message}`); return null; });
+    for (const c of viaParent || []) children.set(c.key, c.summary);
+    if (isEpic) {
+      const viaEpic = await jqlKeys(`"Epic Link" = "${key}" ORDER BY key`, limit).catch(e => { if (e instanceof Cancelled) throw e; return null; });
+      for (const c of viaEpic || []) children.set(c.key, c.summary);
+    }
+  }
+  const links = ((f.issuelinks) || []).map(l => {
+    const other = l.outwardIssue || l.inwardIssue;
+    return other ? {
+      key: other.key, summary: other.fields && other.fields.summary,
+      status: other.fields && other.fields.status && other.fields.status.name,
+      relation: l.outwardIssue ? (l.type && l.type.outward) : (l.type && l.type.inward),
+    } : null;
+  }).filter(Boolean);
+  const parent = f.parent ? { key: f.parent.key, summary: f.parent.fields && f.parent.fields.summary } : null;
+  let remoteLinks = [];
+  if (issue) {
+    try {
+      remoteLinks = (await request(japi(`/issue/${encodeURIComponent(key)}/remotelink`)) || []).map(rl => ({
+        title: rl.object && rl.object.title, url: rl.object && rl.object.url,
+        relationship: rl.relationship || null, application: rl.application && (rl.application.type || rl.application.name) || null,
+      }));
+    } catch (e) { if (e instanceof Cancelled) throw e; warn(`could not read the remote links of ${key}: ${e.message}`); }
+  }
+
+  // Comments
+  let comments = [];
+  if (CFG.includeComments) {
+    if (pr) comments = pr.comments;
+    else {
+      try { comments = await fetchIssueComments(key, issue); }
+      catch (e) { if (e instanceof Cancelled) throw e; warn(`could not read the comments of ${key}: ${e.message}`); }
+    }
+  }
+
+  // Files: every file attached to the issue (unless 'none')
+  const attList = issue
+    ? ((f.attachment) || []).map(a => ({ id: String(a.id), filename: a.filename, size: a.size, mimeType: a.mimeType, created: a.created,
+                                         author: a.author && a.author.displayName, content: a.content }))
+    : pr.attachments;
+  const byAttId = new Map(attList.filter(a => a.id).map(a => [a.id, a]));
+  const fileEntries = new Map();     // attachment id or url -> entry
+  const sizeLimit = SITE.origin === TAB_ORIGIN ? CFG.maxFileBytes : Math.min(CFG.maxFileBytes, CFG.maxCrossSiteFileBytes);
+  const getAttachment = async a => {
+    const k = a.id || a.content;
+    if (fileEntries.has(k)) return fileEntries.get(k);
+    let e;
+    if (a.size && sizeLimit && a.size > sizeLimit) e = { filename: a.filename, missing: 'too-large', size: a.size };
+    else {
+      e = await downloadFile({ url: a.content, filename: a.filename }, key);
+      if (e.missing === 'not-found' && a.id) {   // some sites serve files only from the REST path
+        e = await downloadFile({ url: `${base}/rest/api/2/attachment/content/${a.id}`, filename: a.filename }, key);
+      }
+    }
+    fileEntries.set(k, e);
+    return e;
+  };
+  const downloadIssueFiles = CFG.output === 'zip' && CFG.attachments !== 'none';
+  if (downloadIssueFiles) for (const a of attList) a.entry = await getAttachment(a);
+
+  // Resolve placeholders inside every text section
+  const resolveRef = async ref => {
+    if (ref.external) return { missing: 'other-site', url: ref.external };
+    const a = ref.attId ? byAttId.get(ref.attId) : attList.find(x => x.filename === ref.filename);
+    if (a && downloadIssueFiles) return getAttachment(a);
+    if (downloadIssueFiles && ref.url) return downloadFile(ref, key);
+    return { url: (a && a.content) || ref.url, missing: CFG.attachments === 'none' ? 'files-off' : 'not-downloaded' };
+  };
+  const externalLinks = [];
+  for (const s of sections) {
+    if (!s.r) continue;
+    const imgs = [];
+    for (const ref of s.r.imgRefs) imgs.push(await resolveRef(ref));
+    const fls = [];
+    for (const ref of s.r.fileRefs) fls.push(await resolveRef(ref));
+    s.markdown = s.markdown
+      .replace(/!\[([^\]]*)\]\(pe-img:\/\/(\d+)\)/g, (m, alt, i) => { const e = imgs[Number(i)]; return e && e.file ? `![${alt}](${relFile(e)})` : `[image: ${alt}${e && e.url ? ' — ' + e.url : ''}]`; })
+      .replace(/\(pe-file:\/\/(\d+)\)/g, (m, i) => { const e = fls[Number(i)]; return e && e.file ? `(${relFile(e)})` : `(${(e && e.url) || ''})`; })
+      .replace(/\[diagram: ([^\]]*)\]\(pe-diagram:\/\/\d+\)/g, '[diagram: $1]')
+      .replace(/\(pe-title:\/\/(\d+)\)/g, (m, i) => `(${(s.r.titleLinks[Number(i)] || {}).href || ''})`)
+      .replace(/\(pe-page:\/\/(\d+)\)/g, (m, pid) => `(${base}/pages/viewpage.action?pageId=${pid})`);
+    externalLinks.push(...s.r.externalLinks);
+  }
+  const textMentions = new Set(renders.flatMap(r => r.mentions).filter(k => k !== key));
+
+  const rec = {
+    kind: 'jira', site: SITE, key, id: issue ? String(issue.id) : null, title: summary, url: issueUrl(key),
+    type: fmtValue(f.issuetype), status: fmtValue(f.status), priority: fmtValue(f.priority),
+    project: f.project ? f.project.key : key.split('-')[0],
+    created: f.created || null, updated: f.updated || null, resolution: fmtValue(f.resolution),
+    assignee: fmtValue(f.assignee), reporter: fmtValue(f.reporter),
+    labels: f.labels || [], components: (f.components || []).map(c => c.name), fixVersions: (f.fixVersions || []).map(v => v.name),
+    depth, via, from, fromSite: item.fromSite || null, portal: !!pr,
+    parent, subtasks, children: [...children].map(([k, s]) => ({ key: k, summary: s })),
+    links, remoteLinks, mentionedKeys: [...mentioned], textMentions: [...textMentions],
+    details, sections, comments,
+    attachments: attList.map(a => ({ id: a.id, filename: a.filename, size: a.size, mimeType: a.mimeType, created: a.created, author: a.author,
+                                     file: a.entry && a.entry.file, missing: a.entry ? a.entry.missing : (CFG.attachments === 'none' ? 'files-off' : null) })),
+    history: issue && issue.changelog ? issue.changelog.histories || [] : [],
+    raw: issue || pr.raw,
+  };
+  docs.set(dkey('jira', key), rec);
+  log(`[${docs.size}/${CFG.maxPages}] depth ${depth}${SITE.root ? '' : ' · ' + SITE.label} · ${key} ${summary}` +
+      ` (${rec.attachments.filter(a => a.file).length} files, ${comments.length} comments)`);
+
+  if (depth < CFG.depth) {
+    const push = (k, how, text) => { if (k && k !== key) enqueue(queue, { kind: 'jira', site: SITE, key: k, depth: depth + 1, via: how, from: key, text }); };
+    if (CFG.followChildren) for (const [k, s] of children) push(k, 'child', s);
+    if (CFG.followLinks) {
+      if (parent) push(parent.key, 'parent', parent.summary);
+      for (const l of links) push(l.key, 'link', l.summary);
+      for (const k of textMentions) push(k, 'mention', null);
+    }
+  }
+  for (const rl of remoteLinks) if (rl.url) routeCrossSite(rl.url, key, depth, queue, rl.title);
+  for (const x of externalLinks) routeCrossSite(x.href, key, depth, queue, x.text);
+  for (const k of mentioned) routeIssueKey(k, key, depth, queue, 'field-key');
+}
+
+function sweepJira(r) {
+  const reasonFor = how => (how === 'child' ? (!CFG.followChildren ? 'children-off' : (r.depth >= CFG.depth ? 'depth' : 'page-cap'))
+                                            : (!CFG.followLinks ? 'links-off' : (r.depth >= CFG.depth ? 'depth' : 'page-cap')));
+  for (const c of r.subtasks.concat(r.children)) if (!docs.has(dkey('jira', c.key))) uf(c.key, { kind: 'jira', key: c.key, title: c.summary, from: r.key, via: 'child', reason: reasonFor('child') });
+  for (const l of r.links) if (!docs.has(dkey('jira', l.key))) uf(l.key, { kind: 'jira', key: l.key, title: l.summary, relation: l.relation, from: r.key, via: 'link', reason: reasonFor('link') });
+  if (r.parent && !docs.has(dkey('jira', r.parent.key))) uf(r.parent.key, { kind: 'jira', key: r.parent.key, title: r.parent.summary, from: r.key, via: 'parent', reason: reasonFor('link') });
+  for (const k of r.textMentions) if (!docs.has(dkey('jira', k))) uf(k, { kind: 'jira', key: k, from: r.key, via: 'mention', reason: reasonFor('link') });
+}
+
+async function crawl(rootItem) {
+  const queue = [rootItem];
   while (queue.length) {
-    if (isCancelled()) { cancelled = true; break; }
+    if (isCancelled() && docs.size) { cancelled = true; break; }
     if (docs.size >= CFG.maxPages) { capHit = true; break; }
     const item = queue.shift();
-    const { key, depth, via, from } = item;
-    if (docs.has('j:' + key)) continue;
-    const isRoot = via === 'root';
+    useSite(item.site);
+    const refInfo = { from: item.from, ...(item.fromSite ? { fromSite: item.fromSite } : {}), via: item.via, text: item.text || null };
     try {
-      if (!isRoot && CFG.sameProjectOnly && !allowedProjects.has(key.split('-')[0])) {
-        noteUnfollowed(key, { kind: 'jira', key, from, via, reason: 'other-project' });
+      if (deadSites.has(SITE.base)) {
+        uf(itemId(item), { kind: item.kind, ...(item.kind === 'jira' ? { key: item.key } : { id: item.id, title: item.title }), ...refInfo, reason: 'login-needed' });
         continue;
       }
-      let issue = null, pr = null;
-      try { issue = await fetchIssue(key); }
-      catch (e) {
-        if (e instanceof Cancelled || e.status === 'login') throw e;
-        if (isRoot && (portal || e.status === 403 || e.status === 404 || e.status === 401)) {
-          try { pr = await fetchPortalRequest(key); warn('no agent access to this issue, exported it as a portal request'); }
-          catch (e2) { if (e2 instanceof Cancelled) throw e2; throw e; }
-        } else throw e;
-      }
-      const f = issue ? issue.fields : pr.fields;
-      const summary = f.summary || key;
-      if (!isRoot && EXCLUDE_RE.some(re => re.test(summary))) {
-        noteUnfollowed(key, { kind: 'jira', key, title: summary, from, via, reason: 'excluded-title' });
-        continue;
-      }
-      const names = (issue && issue.names) || {};
-      const rf = (issue && issue.renderedFields) || {};
-
-      // Text sections: description, environment, rich-text custom fields
-      const sections = [];
-      const renders = [];
-      const addSection = (title, html, rawText) => {
-        if (html) {
-          const r = renderMd(html, key);
-          renders.push(r);
-          sections.push({ title, r, markdown: r.markdown });
-        } else if (rawText) {
-          sections.push({ title, markdown: String(rawText) });
+      if (item.kind === 'confluence' && !item.id && item.title) {
+        const rid = await resolveTitle(item.space, item.title);
+        if (!rid) {
+          uf(itemId(item), { kind: 'confluence', title: item.title, space: item.space, ...refInfo, reason: rid === undefined ? 'title-lookup-cap' : 'title-not-found' });
+          continue;
         }
-      };
-      if (issue) {
-        addSection('Description', rf.description, f.description);
-        for (const [fid, html] of Object.entries(rf)) {
-          if (['description', 'comment', 'environment', 'worklog', 'attachment'].includes(fid)) continue;
-          if (typeof html !== 'string' || !html.trim() || typeof f[fid] !== 'string') continue;
-          addSection(names[fid] || fid, html, f[fid]);
-        }
-        addSection('Environment', rf.environment, f.environment);
-      } else {
-        for (const fv of pr.fieldValues) {
-          if (fv.fieldId === 'summary') continue;
-          const html = fv.renderedValue && fv.renderedValue.html;
-          if (html || (typeof fv.value === 'string' && fv.value.length > 80)) addSection(fv.label || fv.fieldId, html, fv.value);
-        }
+        item.id = rid;
       }
-      const richFieldIds = new Set(Object.keys(rf).filter(fid => typeof rf[fid] === 'string' && rf[fid].trim() && typeof f[fid] === 'string'));
-
-      // Details table
-      const details = [];
-      if (issue) {
-        for (const [fid, v] of Object.entries(f)) {
-          if (SKIP_FIELDS.has(fid) || richFieldIds.has(fid)) continue;
-          const s = fmtValue(v);
-          if (s) details.push([names[fid] || fid, s, fid]);
-        }
-      } else {
-        details.push(['Request type', fmtValue(f.issuetype)], ['Status', fmtValue(f.status)], ['Created', fmtValue(f.created)], ['Reporter', fmtValue(f.reporter)]);
-        for (const fv of pr.fieldValues) {
-          if (fv.fieldId === 'summary' || (fv.renderedValue && fv.renderedValue.html) || (typeof fv.value === 'string' && fv.value.length > 80)) continue;
-          const s = fmtValue(fv.value);
-          if (s) details.push([fv.label || fv.fieldId, s, fv.fieldId]);
-        }
-      }
-      // Issue keys mentioned in custom fields (often links to another Jira)
-      const mentioned = new Set();
-      if (issue) {
-        for (const [fid, v] of Object.entries(f)) {
-          if (!fid.startsWith('customfield_') || v === null) continue;
-          const txt = typeof v === 'string' ? v : JSON.stringify(v);
-          for (const m of txt.matchAll(new RegExp('\\b' + KEY_RE.source + '\\b', 'g'))) if (m[1] !== key) mentioned.add(m[1]);
-        }
-      }
-
-      // Relations
-      const subtasks = ((f.subtasks) || []).map(s => ({ key: s.key, summary: s.fields && s.fields.summary, status: s.fields && s.fields.status && s.fields.status.name }));
-      const children = new Map(subtasks.map(s => [s.key, s.summary]));
-      const isEpic = /epic/i.test((f.issuetype && f.issuetype.name) || '') || (f.issuetype && f.issuetype.hierarchyLevel === 1);
-      if (issue && CFG.followChildren && depth < CFG.depth) {
-        const limit = CFG.maxPages;
-        const viaParent = await jqlKeys(`parent = "${key}" ORDER BY key`, limit).catch(e => { if (e instanceof Cancelled) throw e; warn(`child search for ${key} failed: ${e.message}`); return null; });
-        for (const c of viaParent || []) children.set(c.key, c.summary);
-        if (isEpic) {
-          const viaEpic = await jqlKeys(`"Epic Link" = "${key}" ORDER BY key`, limit).catch(e => { if (e instanceof Cancelled) throw e; return null; });
-          for (const c of viaEpic || []) children.set(c.key, c.summary);
-        }
-      }
-      const links = ((f.issuelinks) || []).map(l => {
-        const other = l.outwardIssue || l.inwardIssue;
-        return other ? {
-          key: other.key, summary: other.fields && other.fields.summary,
-          status: other.fields && other.fields.status && other.fields.status.name,
-          relation: l.outwardIssue ? (l.type && l.type.outward) : (l.type && l.type.inward),
-        } : null;
-      }).filter(Boolean);
-      const parent = f.parent ? { key: f.parent.key, summary: f.parent.fields && f.parent.fields.summary } : null;
-      let remoteLinks = [];
-      if (issue) {
-        try {
-          remoteLinks = (await request(japi(`/issue/${encodeURIComponent(key)}/remotelink`)) || []).map(rl => ({
-            title: rl.object && rl.object.title, url: rl.object && rl.object.url,
-            relationship: rl.relationship || null, application: rl.application && (rl.application.type || rl.application.name) || null,
-          }));
-        } catch (e) { if (e instanceof Cancelled) throw e; warn(`could not read the remote links of ${key}: ${e.message}`); }
-      }
-      for (const rl of remoteLinks) if (rl.url) noteCrossSite(rl.url, key);
-
-      // Comments
-      let comments = [];
-      if (CFG.includeComments) {
-        if (pr) comments = pr.comments;
-        else {
-          try { comments = await fetchIssueComments(key, issue); }
-          catch (e) { if (e instanceof Cancelled) throw e; warn(`could not read the comments of ${key}: ${e.message}`); }
-        }
-      }
-
-      // Files: every file attached to the issue (unless 'none')
-      const attList = issue
-        ? ((f.attachment) || []).map(a => ({ id: String(a.id), filename: a.filename, size: a.size, mimeType: a.mimeType, created: a.created,
-                                             author: a.author && a.author.displayName, content: a.content }))
-        : pr.attachments;
-      const byAttId = new Map(attList.filter(a => a.id).map(a => [a.id, a]));
-      const fileEntries = new Map();     // attachment id or url -> entry
-      const getAttachment = async a => {
-        const k = a.id || a.content;
-        if (fileEntries.has(k)) return fileEntries.get(k);
-        let e;
-        if (a.size && CFG.maxFileBytes && a.size > CFG.maxFileBytes) e = { filename: a.filename, missing: 'too-large', size: a.size };
-        else {
-          e = await downloadFile({ url: a.content, filename: a.filename }, key);
-          if (e.missing === 'not-found' && a.id) {   // some sites serve files only from the REST path
-            e = await downloadFile({ url: `${base}/rest/api/2/attachment/content/${a.id}`, filename: a.filename }, key);
-          }
-        }
-        fileEntries.set(k, e);
-        return e;
-      };
-      const allRenders = [...renders];
-      const downloadIssueFiles = CFG.output === 'zip' && CFG.attachments !== 'none';
-      if (downloadIssueFiles) for (const a of attList) a.entry = await getAttachment(a);
-
-      // Resolve placeholders inside every text section
-      const resolveRef = async ref => {
-        if (ref.external) return { missing: 'other-site', url: ref.external };
-        const a = ref.attId ? byAttId.get(ref.attId) : attList.find(x => x.filename === ref.filename);
-        if (a && downloadIssueFiles) return getAttachment(a);
-        if (downloadIssueFiles && ref.url) return downloadFile(ref, key);
-        return { url: (a && a.content) || ref.url, missing: CFG.attachments === 'none' ? 'files-off' : 'not-downloaded' };
-      };
-      for (const s of sections) {
-        if (!s.r) continue;
-        const imgs = [];
-        for (const ref of s.r.imgRefs) imgs.push(await resolveRef(ref));
-        const fls = [];
-        for (const ref of s.r.fileRefs) fls.push(await resolveRef(ref));
-        s.markdown = s.markdown
-          .replace(/!\[([^\]]*)\]\(pe-img:\/\/(\d+)\)/g, (m, alt, i) => { const e = imgs[Number(i)]; return e && e.file ? `![${alt}](${relFile(e)})` : `[image: ${alt}${e && e.url ? ' — ' + e.url : ''}]`; })
-          .replace(/\(pe-file:\/\/(\d+)\)/g, (m, i) => { const e = fls[Number(i)]; return e && e.file ? `(${relFile(e)})` : `(${(e && e.url) || ''})`; })
-          .replace(/\[diagram: ([^\]]*)\]\(pe-diagram:\/\/\d+\)/g, '[diagram: $1]')
-          .replace(/\(pe-title:\/\/(\d+)\)/g, (m, i) => `(${(s.r.titleLinks[Number(i)] || {}).href || ''})`)
-          .replace(/\(pe-page:\/\/(\d+)\)/g, (m, pid) => `(${base}/pages/viewpage.action?pageId=${pid})`);
-        for (const x of s.r.externalLinks) noteCrossSite(x.href, key);
-      }
-      const textMentions = new Set(allRenders.flatMap(r => r.mentions).filter(k => k !== key));
-
-      const rec = {
-        kind: 'jira', key, id: issue ? String(issue.id) : null, title: summary, url: issueUrl(key),
-        type: fmtValue(f.issuetype), status: fmtValue(f.status), priority: fmtValue(f.priority),
-        project: f.project ? f.project.key : key.split('-')[0],
-        created: f.created || null, updated: f.updated || null, resolution: fmtValue(f.resolution),
-        assignee: fmtValue(f.assignee), reporter: fmtValue(f.reporter),
-        labels: f.labels || [], components: (f.components || []).map(c => c.name), fixVersions: (f.fixVersions || []).map(v => v.name),
-        depth, via, from, portal: !!pr,
-        parent, subtasks, children: [...children].map(([k, s]) => ({ key: k, summary: s })),
-        links, remoteLinks, mentionedKeys: [...mentioned], textMentions: [...textMentions],
-        details, sections, comments,
-        attachments: attList.map(a => ({ id: a.id, filename: a.filename, size: a.size, mimeType: a.mimeType, created: a.created, author: a.author,
-                                         file: a.entry && a.entry.file, missing: a.entry ? a.entry.missing : (CFG.attachments === 'none' ? 'files-off' : null) })),
-        history: issue && issue.changelog ? issue.changelog.histories || [] : [],
-        raw: issue || pr.raw,
-      };
-      docs.set('j:' + key, rec);
-      log(`[${docs.size}/${CFG.maxPages}] depth ${depth} · ${key} ${summary} (${rec.attachments.filter(a => a.file).length} files, ${comments.length} comments)`);
-
-      if (depth < CFG.depth) {
-        const push = (k, how, text) => {
-          if (!k || k === key || docs.has('j:' + k) || queue.some(q => q.key === k)) return;
-          queue.push({ key: k, depth: depth + 1, via: how, from: key, text });
-        };
-        if (CFG.followChildren) for (const [k, s] of children) push(k, 'child', s);
-        if (CFG.followLinks) {
-          if (parent) push(parent.key, 'parent', parent.summary);
-          for (const l of links) push(l.key, 'link', l.summary);
-          for (const k of textMentions) push(k, 'mention', null);
-        }
-      }
+      if (docs.has(dkey(item.kind, itemId(item)))) continue;
+      if (item.kind === 'jira') await processJira(item, queue);
+      else await processConfluence(item, queue);
     } catch (e) {
       if (e instanceof Cancelled) { cancelled = true; break; }
-      if (isRoot || e.status === 'login') throw e;
-      failures++;
-      warn(`skipped issue ${key}: ${e.message}`);
-      noteUnfollowed(key, { kind: 'jira', key, text: item.text || null, from, via, reason: reasonOf(e), detail: e.message });
+      if (item.via === 'root' || (e.status === 'login' && SITE.root)) throw e;
+      if (item.kind === 'jira' && (e.status === 403 || e.status === 404) && item.altSites && item.altSites.length) {
+        enqueue(queue, { ...item, site: item.altSites[0], altSites: item.altSites.slice(1) }, true);
+        continue;
+      }
+      if (e.status === 'login' || e.status === 'site-access') {
+        deadSites.add(SITE.base);
+        warn(e.status === 'login'
+          ? `not logged in to ${SITE.base}: open it in this browser and log in to include its ${SITE.kind === 'jira' ? 'issues' : 'pages'}`
+          : `${SITE.base}: ${e.message}`);
+      } else {
+        failures++;
+        warn(`skipped ${item.kind === 'jira' ? 'issue' : 'page'} ${itemId(item)}${SITE.root ? '' : ' on ' + SITE.label}: ${e.message}`);
+      }
+      uf(itemId(item), { kind: item.kind, ...(item.kind === 'jira' ? { key: item.key } : { id: item.id }), ...refInfo, reason: reasonOf(e), detail: e.message });
     }
     await sleep(CFG.delayMs);
   }
-  for (const q of queue) noteUnfollowed(q.key, { kind: 'jira', key: q.key, text: q.text || null, from: q.from, via: q.via, reason: cancelled ? 'cancelled' : 'page-cap' });
-  for (const r of docs.values()) {
-    if (r.kind !== 'jira') continue;
-    const reasonFor = how => (how === 'child' ? (!CFG.followChildren ? 'children-off' : (r.depth >= CFG.depth ? 'depth' : 'page-cap'))
-                                              : (!CFG.followLinks ? 'links-off' : (r.depth >= CFG.depth ? 'depth' : 'page-cap')));
-    for (const c of r.subtasks.concat(r.children)) if (!docs.has('j:' + c.key)) noteUnfollowed(c.key, { kind: 'jira', key: c.key, title: c.summary, from: r.key, via: 'child', reason: reasonFor('child') });
-    for (const l of r.links) if (!docs.has('j:' + l.key)) noteUnfollowed(l.key, { kind: 'jira', key: l.key, title: l.summary, relation: l.relation, from: r.key, via: 'link', reason: reasonFor('link') });
-    if (r.parent && !docs.has('j:' + r.parent.key)) noteUnfollowed(r.parent.key, { kind: 'jira', key: r.parent.key, title: r.parent.summary, from: r.key, via: 'parent', reason: reasonFor('link') });
-    for (const k of r.textMentions) if (!docs.has('j:' + k)) noteUnfollowed(k, { kind: 'jira', key: k, from: r.key, via: 'mention', reason: reasonFor('link') });
+  for (const q of queue) {
+    useSite(q.site);
+    uf(itemId(q), { kind: q.kind, ...(q.kind === 'jira' ? { key: q.key } : { id: q.id, title: q.title }), from: q.from, via: q.via,
+                    text: q.text || null, reason: cancelled ? 'cancelled' : 'page-cap' });
   }
+  for (const rec of [...docs.values()]) {
+    useSite(rec.site);
+    if (rec.kind === 'confluence') sweepConfluence(rec); else sweepJira(rec);
+  }
+  // notes about items that were exported after all (reached another way)
+  for (const [k, u] of [...unfollowed]) {
+    const id = u.kind === 'jira' ? u.key : u.id;
+    if (id && docs.has(dkeyFor(u.kind, { base: u.site || ROOT_SITE.base }, id))) unfollowed.delete(k);
+  }
+  useSite(ROOT_SITE);
 }
 
 // ─────────────────────────────────────────────────────────────────────────
@@ -1512,9 +1691,12 @@ async function crawlJira(rootKey, portal) {
 // ─────────────────────────────────────────────────────────────────────────
 log(`v${VERSION} · ${KIND === 'jira' ? 'Jira issue ' + target.key : 'Confluence page ' + target.id} · depth ${CFG.depth} · up to ${CFG.maxPages} items`);
 const startedAt = Date.now();
+if (SITES.length > 1) log(`also reading: ${SITES.filter(x => !x.root).map(x => x.kind + ' ' + x.base).join(', ')}`);
+if (PENDING_SITES.length) log(`not allowed yet (links listed only): ${PENDING_SITES.map(x => x.base).join(', ')}`);
 try {
-  if (KIND === 'jira') await crawlJira(target.key, target.portal);
-  else await crawlConfluence(target.id);
+  await crawl(KIND === 'jira'
+    ? { kind: 'jira', site: ROOT_SITE, key: target.key, portal: target.portal, depth: 0, via: 'root', from: null }
+    : { kind: 'confluence', site: ROOT_SITE, id: target.id, depth: 0, via: 'root', from: null });
 } catch (e) {
   if (e instanceof Cancelled) cancelled = true;
   else if (e.status === 'login' || e.status === 401) {
@@ -1572,19 +1754,41 @@ if (titleCapHit) warnings.push(`title lookup limit (${CFG.maxResolutions}) reach
 if (totalCapHit) warnings.push(`total file size limit (${Math.round(CFG.maxTotalBytes / 1048576)} MB) reached; later files were not downloaded`);
 if (oversized) warnings.push(`${oversized} linked page(s) skipped as too large`);
 
-for (const d of items) d.stem = d.kind === 'jira' ? `${safeName(d.key)}-${slug(d.title, 50)}` : `${d.id}-${slug(d.title, 50)}`;
-const byPage = new Map(items.filter(d => d.kind === 'confluence').map(d => [d.id, d]));
-const byIssue = new Map(items.filter(d => d.kind === 'jira').map(d => [d.key, d]));
-const docPath = d => (d.kind === 'jira' ? `issues/${d.stem}.md` : `pages/${d.stem}.md`);
-
-// Cross-links between exported items: relative from inside pages/ or issues/
-function relLinks(md, fromKind) {
-  const up = '../';
-  return md
-    .replace(/\(pe-page:\/\/(\d+)\)/g, (_, pid) => byPage.has(pid) ? `(${up}${docPath(byPage.get(pid))})` : `(${base}/pages/viewpage.action?pageId=${pid})`)
-    .replace(/\(pe-issue:\/\/([^)]+)\)/g, (_, k) => byIssue.has(k) ? `(${up}${docPath(byIssue.get(k))})` : `(${issueUrl(k)})`);
+// Items from connected sites get the site name in their file names
+for (const d of items) {
+  const pre = d.site.root ? '' : `${d.site.label}_`;
+  d.fileKey = d.kind === 'jira' ? `${pre}${safeName(d.key)}` : `${pre}${d.id}`;
+  d.stem = `${d.fileKey}-${slug(d.title, 50)}`;
+  d.path = uniquePath(d.kind === 'jira' ? `issues/${d.stem}.md` : `pages/${d.stem}.md`);
 }
-const issueLink = k => (byIssue.has(k) ? `[${k}](../${docPath(byIssue.get(k))})` : `[${k}](${issueUrl(k)})`);
+const byPage = new Map(items.filter(d => d.kind === 'confluence').map(d => [`${d.site.base}|${d.id}`, d]));
+const byIssue = new Map(items.filter(d => d.kind === 'jira').map(d => [`${d.site.base}|${d.key}`, d]));
+const docPath = d => d.path;
+const enc_ = p => p.split('/').map(encodeURIComponent).join('/');
+
+// Links between exported items become relative; others keep their address.
+function relLinks(md, d) {
+  const b = d.site.base;
+  return String(md)
+    .replace(/\(pe-page:\/\/(\d+)\)/g, (_, pid) => byPage.has(`${b}|${pid}`) ? `(../${enc_(byPage.get(`${b}|${pid}`).path)})` : `(${b}/pages/viewpage.action?pageId=${pid})`)
+    .replace(/\(pe-issue:\/\/([^)]+)\)/g, (_, k) => byIssue.has(`${b}|${k}`) ? `(../${enc_(byIssue.get(`${b}|${k}`).path)})` : `(${b}/browse/${k})`)
+    .replace(/\]\((https?:\/\/[^)\s]+)\)/g, (m, url) => {
+      // a plain link to an item that is also in this export (often across sites)
+      const c = classifyCrossSite(url);
+      if (!c) return m;
+      const site = siteFor(c.url, c.kind);
+      if (!site) return m;
+      let hit = null;
+      if (c.kind === 'jira') hit = byIssue.get(`${site.base}|${c.key}`);
+      else if (c.id) hit = byPage.get(`${site.base}|${c.id}`);
+      else hit = items.find(x => x.kind === 'confluence' && x.site === site && x.title === c.title && (!c.space || x.space === c.space));
+      return hit ? `](../${enc_(hit.path)})` : m;
+    });
+}
+const issueLink = (k, d) => {
+  const hit = byIssue.get(`${d.site.base}|${k}`);
+  return hit ? `[${k}](../${enc_(hit.path)})` : `[${k}](${d.site.base}/browse/${k})`;
+};
 const y = v => (v === null || v === undefined || v === '' ? '""' : JSON.stringify(v));
 
 function confluenceMarkdown(p) {
@@ -1595,6 +1799,7 @@ function confluenceMarkdown(p) {
     `id: ${y(p.id)}`,
     `space: ${y(p.space)}`,
     `url: ${y(p.url)}`,
+    `site: ${y(p.site.base)}`,
     `version: ${p.version ?? '""'}`,
     `updated: ${y(p.updated)}`,
     `labels: ${JSON.stringify(p.labels || [])}`,
@@ -1610,7 +1815,7 @@ function confluenceMarkdown(p) {
   // numbered in reading order, with the thread as the footnote.
   const byRef = new Map(p.comments.filter(c => c.markerRef && !c.parentId).map(c => [c.markerRef, c]));
   const labels = new Map();
-  let body = relLinks(p.markdown, 'confluence').replace(/\[\^pe-cm:([^\]]*)\]/g, (m, ref) => {
+  let body = relLinks(p.markdown, p).replace(/\[\^pe-cm:([^\]]*)\]/g, (m, ref) => {
     const c = byRef.get(ref);
     if (!c) return '';
     if (!labels.has(ref)) labels.set(ref, `c${labels.size + 1}`);
@@ -1629,7 +1834,7 @@ function confluenceMarkdown(p) {
   };
   const oneLine = c => {
     const head = [c.author || 'unknown', c.created ? String(c.created).slice(0, 16).replace('T', ' ') : ''].filter(Boolean).join(' · ');
-    return `**${head}**: ${String(relLinks(c.markdown || '', 'x')).replace(/\s*\n+\s*/g, ' ').trim()}`;
+    return `**${head}**: ${String(relLinks(c.markdown || '', p)).replace(/\s*\n+\s*/g, ' ').trim()}`;
   };
   const notes = [];
   for (const [ref, label] of labels) {
@@ -1641,12 +1846,12 @@ function confluenceMarkdown(p) {
                t.map((c, i) => (i ? '↳ ' : '') + oneLine(c)).join(' '));
   }
   const rest = p.comments.filter(c => !anchoredIds.has(c.id));
-  if (rest.length) out.push('', '---', '', `## Comments (${rest.length})`, '', ...commentLines(rest));
+  if (rest.length) out.push('', '---', '', `## Comments (${rest.length})`, '', ...commentLines(rest, p));
   if (notes.length) out.push('', '---', '', `## Inline comments (${notes.length})`, '', ...notes.flatMap(n => [n, '']));
   return out.join('\n') + '\n';
 }
 
-function commentLines(comments) {
+function commentLines(comments, doc) {
   const byParent = new Map();
   for (const c of comments) {
     const k = c.parentId || '';
@@ -1659,7 +1864,7 @@ function commentLines(comments) {
     const head = [c.author || 'unknown', c.created ? String(c.created).slice(0, 16).replace('T', ' ') : '',
                   c.location === 'inline' ? 'inline' : '', c.resolution ? c.resolution : '', c.visibility || ''].filter(Boolean).join(' · ');
     lines.push(`${ind}- **${head}**` + (c.inlineSelection ? ` — on "${mdText(c.inlineSelection)}"` : ''));
-    for (const l of String(relLinks(c.markdown || '', 'x')).split('\n')) if (l.trim()) lines.push(`${ind}  ${l}`);
+    for (const l of String(relLinks(c.markdown || '', doc)).split('\n')) if (l.trim()) lines.push(`${ind}  ${l}`);
     for (const r of byParent.get(c.id) || []) emit(r, level + 1);
   };
   const ids = new Set(comments.map(c => c.id));
@@ -1686,6 +1891,7 @@ function jiraMarkdown(r) {
     `priority: ${y(r.priority)}`,
     `project: ${y(r.project)}`,
     `url: ${y(r.url)}`,
+    `site: ${y(r.site.base)}`,
     `created: ${y(r.created)}`,
     `updated: ${y(r.updated)}`,
     `labels: ${JSON.stringify(r.labels)}`,
@@ -1696,27 +1902,27 @@ function jiraMarkdown(r) {
     '---', '',
     `# ${r.key}: ${r.title}`, '',
   ];
-  if (r.parent) out.push(`Parent: ${issueLink(r.parent.key)}${r.parent.summary ? ' ' + r.parent.summary : ''}`, '');
+  if (r.parent) out.push(`Parent: ${issueLink(r.parent.key, r)}${r.parent.summary ? ' ' + r.parent.summary : ''}`, '');
   if (r.details.length) {
     out.push('## Details', '', '| Field | Value |', '| --- | --- |');
     for (const [name, val] of r.details) out.push(`| ${cell(name)} | ${cell(val)} |`);
     out.push('');
   }
-  for (const s of r.sections) out.push(`## ${s.title}`, '', demoteHeadings(relLinks(s.markdown, 'jira')), '');
+  for (const s of r.sections) out.push(`## ${s.title}`, '', demoteHeadings(relLinks(s.markdown, r)), '');
   const kids = r.children.length ? r.children : r.subtasks;
   if (kids.length) {
     out.push('## Child issues', '');
-    for (const c of kids) out.push(`- ${issueLink(c.key)} ${c.summary || ''}`);
+    for (const c of kids) out.push(`- ${issueLink(c.key, r)} ${c.summary || ''}`);
     out.push('');
   }
   if (r.links.length) {
     out.push('## Linked issues', '');
-    for (const l of r.links) out.push(`- ${l.relation || 'relates to'} ${issueLink(l.key)} ${l.summary || ''}${l.status ? ' (' + l.status + ')' : ''}`);
+    for (const l of r.links) out.push(`- ${l.relation || 'relates to'} ${issueLink(l.key, r)} ${l.summary || ''}${l.status ? ' (' + l.status + ')' : ''}`);
     out.push('');
   }
   if (r.remoteLinks.length) {
     out.push('## Web links', '');
-    for (const l of r.remoteLinks) out.push(`- ${l.relationship ? l.relationship + ': ' : ''}[${mdText(l.title || l.url)}](${l.url})`);
+    for (const l of r.remoteLinks) out.push(relLinks(`- ${l.relationship ? l.relationship + ': ' : ''}[${mdText(l.title || l.url)}](${l.url})`, r));
     out.push('');
   }
   if (r.mentionedKeys.length) out.push('## Issue keys in other fields', '', r.mentionedKeys.join(', '), '');
@@ -1727,7 +1933,7 @@ function jiraMarkdown(r) {
     }
     out.push('');
   }
-  if (r.comments.length) out.push(`## Comments (${r.comments.length})`, '', ...commentLines(r.comments), '');
+  if (r.comments.length) out.push(`## Comments (${r.comments.length})`, '', ...commentLines(r.comments, r), '');
   if (r.history.length) {
     out.push('## History', '');
     for (const h of r.history) {
@@ -1846,7 +2052,7 @@ if (CFG.output === 'bundle') {
   const header = { base, root: root.id || root.key, rootTitle: root.title, generated: stampIso, pages: items.length, kind: KIND };
   const parts = [`<!--CONFLUENCE-BUNDLE ${JSON.stringify(header)}-->`, ''];
   for (const d of items) {
-    const md = d.kind === 'jira' ? jiraMarkdown(d).replace(/^---[\s\S]*?---\n\n/, '') : relLinks(d.markdown, 'confluence').replace(/\[\^pe-cm:[^\]]*\]/g, '');
+    const md = d.kind === 'jira' ? jiraMarkdown(d).replace(/^---[\s\S]*?---\n\n/, '') : relLinks(d.markdown, d).replace(/\[\^pe-cm:[^\]]*\]/g, '');
     const metaRec = d.kind === 'jira'
       ? { id: d.key, title: `${d.key}: ${d.title}`, url: d.url, updated: d.updated, depth: d.depth, links: d.links.map(l => l.key), children: d.children.map(c => c.key), images: [] }
       : { id: d.id, title: d.title, space: d.space, url: d.url, version: d.version, updated: d.updated, parent: d.parent, depth: d.depth, links: d.links, children: d.children, images: d.imageNames };
@@ -1928,6 +2134,12 @@ function annotate(md) {
 // ── zip ──
 const enc = new TextEncoder();
 const ROOT_DIR = exportName + '/';
+// d.path is reserved already; everything else gets a unique path here
+const addAt = async (path, text) => {
+  const bytes = enc.encode(text);
+  zipFiles.push({ path, bytes });
+  return { path, size: bytes.length, sha256: await sha256(bytes) };
+};
 const add = async (p, text) => {
   const path = uniquePath(p);
   const bytes = enc.encode(text);
@@ -1943,13 +2155,13 @@ for (const d of items) {
     for (const c of d.comments) {
       if (c.footnote && ann.footnotes[c.footnote]) Object.assign(c, { anchoredAt: { file: docPath(d), ...ann.footnotes[c.footnote] } });
     }
-    const files = { md: await add(docPath(d), mdText_) };
+    const files = { md: await addAt(d.path, mdText_) };
     if (d.source) files.storage = await add(`pages/${d.stem}.storage.html`, d.source);
     if (d.viewHtml) files.view = await add(`pages/${d.stem}.view.html`, d.viewHtml);
     if (d.comments.length) files.comments = await add(`pages/${d.stem}.comments.json`, JSON.stringify(d.comments, null, 2) + '\n');
     pageEntries.push({
-      id: d.id, title: d.title, space: d.space, url: d.url, version: d.version, updated: d.updated, createdBy: d.createdBy,
-      parent: d.parent, breadcrumbs: d.breadcrumbs, depth: d.depth, via: d.via, from: d.from, api: d.api, labels: d.labels,
+      id: d.id, site: d.site.base, title: d.title, space: d.space, url: d.url, version: d.version, updated: d.updated, createdBy: d.createdBy,
+      parent: d.parent, breadcrumbs: d.breadcrumbs, depth: d.depth, via: d.via, from: d.from, fromSite: d.fromSite, api: d.api, labels: d.labels,
       summary: firstSentence(d.markdown), files,
       links: d.links, children: d.children, includes: d.includes, jiraKeys: d.jiraKeys, externalLinks: d.externalLinks,
       images: d.images, linkedFiles: d.files, diagrams: d.diagramFiles, otherFiles: d.extraFiles,
@@ -1961,14 +2173,14 @@ for (const d of items) {
   } else {
     const mdText_ = jiraMarkdown(d);
     const ann = annotate(mdText_);
-    const files = { md: await add(docPath(d), mdText_) };
-    files.json = await add(`issues/${safeName(d.key)}.json`, JSON.stringify(d.raw, null, 2) + '\n');
-    if (d.comments.length) files.comments = await add(`issues/${safeName(d.key)}.comments.json`, JSON.stringify(d.comments, null, 2) + '\n');
+    const files = { md: await addAt(d.path, mdText_) };
+    files.json = await add(`issues/${d.fileKey}.json`, JSON.stringify(d.raw, null, 2) + '\n');
+    if (d.comments.length) files.comments = await add(`issues/${d.fileKey}.comments.json`, JSON.stringify(d.comments, null, 2) + '\n');
     issueEntries.push({
-      key: d.key, id: d.id, title: d.title, type: d.type, status: d.status, priority: d.priority, project: d.project,
+      key: d.key, id: d.id, site: d.site.base, title: d.title, type: d.type, status: d.status, priority: d.priority, project: d.project,
       url: d.url, created: d.created, updated: d.updated, resolution: d.resolution, assignee: d.assignee, reporter: d.reporter,
       labels: d.labels, components: d.components, fixVersions: d.fixVersions, portal: d.portal,
-      depth: d.depth, via: d.via, from: d.from, summary: firstSentence((d.sections[0] || {}).markdown), files,
+      depth: d.depth, via: d.via, from: d.from, fromSite: d.fromSite, summary: firstSentence((d.sections[0] || {}).markdown), files,
       parent: d.parent, children: d.children, links: d.links, remoteLinks: d.remoteLinks,
       mentionedKeys: d.mentionedKeys, attachments: d.attachments, commentCount: d.comments.length,
       outline: ann.outline, references: ann.references,
@@ -1989,22 +2201,22 @@ if (warnings.length) idx.push('**Incomplete export:**', ...warnings.map(w => `- 
 idx.push('## Contents', '');
 for (const d of items) {
   const ind = '  '.repeat(Math.min(d.depth, 3));
-  const label = d.kind === 'jira' ? `${d.key}: ${d.title}` : d.title;
+  const label = (d.kind === 'jira' ? `${d.key}: ${d.title}` : d.title) + (d.site.root ? '' : ` (${d.site.label})`);
   const sum = d.kind === 'jira' ? firstSentence((d.sections[0] || {}).markdown) : firstSentence(d.markdown);
-  idx.push(`${ind}- [${mdText(label)}](${docPath(d).split('/').map(encodeURIComponent).join('/')})` +
+  idx.push(`${ind}- [${mdText(label)}](${enc_(d.path)})` +
            ` — ${d.via === 'root' ? 'start' : d.via}${d.kind === 'jira' && d.status ? ', ' + d.status : ''}` + (sum ? `  \n${ind}  ${sum}` : ''));
 }
 if (unfollowedList.length) {
   idx.push('', `## Not included (${unfollowedList.length})`, '', '| Item | Reason | Linked from |', '| --- | --- | --- |');
   for (const u of unfollowedList.slice(0, 300)) {
     const label = u.key || u.title || u.text || u.id || '';
-    idx.push(`| ${cell(label)}${u.title && u.key ? ' ' + cell(u.title) : ''} | ${u.reason} | ${cell(u.from || '')} |`);
+    idx.push(`| ${cell(label)}${u.title && u.key ? ' ' + cell(u.title) : ''}${u.site ? ' (' + cell(u.site) + ')' : ''} | ${u.reason} | ${cell(u.from || '')} |`);
   }
   if (unfollowedList.length > 300) idx.push('', `…and ${unfollowedList.length - 300} more in manifest.json`);
 }
 if (crossSiteList.length) {
   idx.push('', `## Links to other Confluence / Jira sites (${crossSiteList.length})`, '',
-           'Not followed: the export only reads the site it was started on. Export these separately if they matter.', '');
+           'Not followed: these sites are not connected. Add them under "Connected sites" in the extension settings, or export them separately.', '');
   for (const c of crossSiteList.slice(0, 200)) idx.push(`- ${c.kind} ${c.key || c.id || c.title || ''}${c.url ? ' — ' + c.url : ''}`);
 }
 const indexFile = await add('INDEX.md', idx.join('\n') + '\n');
@@ -2027,7 +2239,11 @@ const manifest = {
   format: 'page-export',
   formatVersion: 1,
   extractor: `page-export ${VERSION}`,
-  source: { kind: KIND, site: origin, base },
+  source: { kind: KIND, site: TAB_ORIGIN, base: ROOT_SITE.base },
+  sites: SITES.map(x => ({ kind: x.kind, base: x.base, root: !!x.root, ...(x.auto ? { auto: true } : {}),
+                           pages: items.filter(d => d.site === x && d.kind === 'confluence').length,
+                           issues: items.filter(d => d.site === x && d.kind === 'jira').length })),
+  sitesNotAllowed: PENDING_SITES.map(x => ({ kind: x.kind, base: x.base })),
   root: root.kind === 'jira' ? { kind: 'jira', key: root.key, title: root.title, url: root.url }
                              : { kind: 'confluence', id: root.id, title: root.title, url: root.url },
   exportedAt: stampIso,
@@ -2039,7 +2255,7 @@ const manifest = {
   settings: {
     depth: CFG.depth, maxPages: CFG.maxPages, followChildren: CFG.followChildren, followLinks: CFG.followLinks,
     followIncludes: CFG.followIncludes, sameSpaceOnly: CFG.sameSpaceOnly, extraSpaces: CFG.extraSpaces,
-    sameProjectOnly: CFG.sameProjectOnly, extraProjects: CFG.extraProjects, maxPageTokens: CFG.maxPageTokens,
+    sameProjectOnly: CFG.sameProjectOnly, extraProjects: CFG.extraProjects, followFieldKeys: CFG.followFieldKeys, maxPageTokens: CFG.maxPageTokens,
     excludeTitles: CFG.excludeTitles, attachments: CFG.attachments, maxFileBytes: CFG.maxFileBytes,
     maxTotalBytes: CFG.maxTotalBytes, includeComments: CFG.includeComments, includeHistory: CFG.includeHistory,
   },

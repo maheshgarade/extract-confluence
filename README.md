@@ -99,16 +99,19 @@ anything else keep their web address. Images and files point into
 | `format`, `formatVersion` | `page-export`, `1` |
 | `extractor` | tool and version |
 | `source`, `root`, `exportedAt`, `name` | which site, which page or issue, when, file name |
+| `sites`, `sitesNotAllowed` | every site read in this export (with how many pages and issues came from each), and connected sites that were not allowed yet |
 | `settings` | the settings used, so the export can be repeated |
 | `counts` | pages, issues, files, files not included, comments, unfollowed links, failures, requests, seconds |
 | `complete`, `warnings` | `false` with the reason when a limit was hit or the export was cancelled |
-| `pages[]` | per Confluence page: id, title, space, url, version, updated, breadcrumbs, depth, `via`, labels, files with SHA-256, links, children, included pages, Jira keys, external links, images, linked files, diagrams, all attachments, comment count, `outline`, `references`, `inlineComments` |
-| `issues[]` | per Jira issue: key, title, type, status, priority, project, dates, people, labels, components, versions, depth, `via`, parent, children, linked issues (with relation), web links, issue keys found in custom fields, attachments, comment count, `outline`, `references` |
+| `pages[]` | per Confluence page: id, `site`, title, space, url, version, updated, breadcrumbs, depth, `via`, labels, files with SHA-256, links, children, included pages, Jira keys, external links, images, linked files, diagrams, all attachments, comment count, `outline`, `references`, `inlineComments` |
+| `issues[]` | per Jira issue: key, `site`, title, type, status, priority, project, dates, people, labels, components, versions, depth, `via`, parent, children, linked issues (with relation), web links, issue keys found in custom fields, attachments, comment count, `outline`, `references` |
 | `unfollowed[]` | every linked page or issue that is **not** in the zip, with a `reason` |
-| `crossSiteLinks[]` | links to Confluence or Jira on **another** site (for example, a Jira issue that links a Confluence page) |
+| `crossSiteLinks[]` | links to Confluence or Jira on sites that are **not connected** (see *Connected sites*) |
 
 `via` says how an item was reached: `root`, `link`, `child`, `include`,
-`parent` or `mention`.
+`parent`, `mention`, `cross-site` (from another site), `jira-macro` (a Jira
+issue macro on a Confluence page) or `field-key` (an issue key in a custom field).
+Items reached from another site also have `fromSite`.
 
 `unfollowed[].reason`:
 
@@ -124,6 +127,8 @@ anything else keep their web address. Images and files point into
 | `cancelled` | you pressed Cancel |
 | `title-not-found`, `title-lookup-cap` | a title-only link that could not be resolved |
 | `children-off`, `links-off` | that kind of link is switched off |
+| `site-access-not-granted` | on a connected site that you have not allowed yet |
+| `login-needed` | on a connected site where you are not logged in in this browser |
 | `network`, `error` | the request failed after retries (`detail` has the message) |
 
 ## Linked pages and issues: how deep it goes
@@ -144,9 +149,72 @@ roughly twice the size, with almost half of it on unrelated pages. It also hit
 the item limit, which makes the result depend on crawl order. If one linked
 item matters, export it on its own; `INDEX.md` lists which items were left out.
 
-The export reads only the site it was started on. A Jira issue that links to a
-Confluence page on another site is listed under `crossSiteLinks`. Export that
-page from Confluence and keep both zips together.
+## Connected sites
+
+Design work usually spans two sites: the Jira epic on one, the design pages on a
+Confluence site, sometimes a second Jira for builds. By default, the export reads
+only the site it starts on, and links to other sites are listed under
+`crossSiteLinks`.
+
+Add those sites under **Connected sites** in the settings, and their links are
+followed too, in the same zip:
+
+1. Open the extension's settings (popup → *All settings and connected sites…*).
+2. Click **Add site**, choose Confluence or Jira, and enter the site address. A
+   page link also works; it is shortened to the site.
+3. Click **Allow access**. Chrome asks once per site.
+4. Stay logged in to that site in the same browser.
+
+How it works:
+- The extension's background script fetches pages from connected sites with your
+  normal browser login on that site. It only reads (GET), and only from sites you
+  allowed.
+- No tokens, passwords or API keys are needed or stored.
+- A link to another site counts as one hop, like any link.
+- Pages and files from a connected site get the site name in their file name, for
+  example `pages/wiki.example.com_555-onboarding-design.md`.
+- Links between items in the export point at the local copies, across sites too.
+- **Jira issue macros** on Confluence pages are followed on the connected Jira.
+- **Issue keys in Jira custom fields** (for example a build epic on another Jira)
+  are followed only when *Follow issue keys found in custom fields* is on. Each
+  connected Jira is tried in turn.
+- **Atlassian Cloud:** Jira and Confluence at the same `*.atlassian.net` address
+  are connected automatically.
+- If you are not logged in to a connected site, its items are listed as
+  `login-needed`. If you have not allowed it yet, they are listed as
+  `site-access-not-granted`. The rest of the export continues either way.
+
+### Settings file
+
+**Export settings…** and **Import settings…** on the settings page save and load
+one JSON file. Use it to give a whole team the same setup: the same connected
+sites, depth and limits, so that every export looks the same.
+
+```json
+{
+  "format": "page-export-settings",
+  "version": 1,
+  "sites": [
+    { "type": "confluence", "url": "https://wiki.example.com" },
+    { "type": "jira", "url": "https://jira.example.com" }
+  ],
+  "settings": {
+    "depth": 1,
+    "attachments": "referenced",
+    "includeComments": true,
+    "followFieldKeys": true,
+    "extraSpaces": ["ARCH"],
+    "maxPages": 80
+  }
+}
+```
+
+- Settings can also be written at the top level, without `"settings"`.
+- Missing settings keep their current value. Unknown settings are ignored and
+  reported.
+- Anything that looks like a token, password or key is ignored, with a warning.
+  The file never needs one.
+- After an import, click **Allow access** for the listed sites.
 
 ## Install and use
 
@@ -162,7 +230,9 @@ page from Confluence and keep both zips together.
    was collected so far.
 5. The zip appears in your Downloads folder.
 
-Settings are remembered and synced with your browser profile.
+Settings are remembered and synced with your browser profile. The popup has the
+quick settings; everything else, including connected sites and the settings file,
+is on the settings page.
 
 ### Without installing anything (browser console)
 
@@ -194,10 +264,12 @@ block at the top of the file. The file is too large for a bookmarklet.
 | Change history / `includeHistory` | off | Jira field changes over time |
 | Max pages + issues / `maxPages` | `80` | Hard stop for one export |
 | Skip linked pages over / `maxPageTokens` | `25000` | Size limit for linked pages (≈ 4 characters per token); 0 = none. Never applies to the start page |
-| Skip a file over / `maxFileBytes` | 25 MB | Per-file limit |
+| Skip a file over / `maxFileBytes` | 25 MB | Per-file limit (files from connected sites: 40 MB at most) |
 | Stop files after / `maxTotalBytes` | 500 MB | Total limit for files |
 | Skip titles / `excludeTitles` | `\[Deprecated\]` | Regular expressions matched against page titles and issue summaries |
 | Leave out table rows / `dropTableRows` | history log, incoming links | Rows left out of the Markdown (the source files keep them) |
+| Follow issue keys in custom fields / `followFieldKeys` | off | Jira: follow keys found in custom fields, on connected Jira sites |
+| Connected sites / `connectedSites` | — | Other Confluence and Jira sites whose links are followed (see above). Console use: same-address sites only |
 | Pause between requests / `delayMs` | `100` | Keeps the load on the server low |
 | `timeoutMs`, `retries` (console only) | 30 s, 4 | Per-request timeout; retries on rate limits, server errors and network errors |
 
@@ -212,11 +284,15 @@ block at the top of the file. The file is too large for a bookmarklet.
 | A linked page or issue you cannot open | Skipped, listed as `no-access`; the export continues |
 | No agent access to a service desk request | Exported through the customer portal API instead |
 | Jira Cloud retired the old search API | Uses the newer search API automatically |
+| Connected site: not logged in | One try, then its items are listed as `login-needed`; the export continues |
+| Connected site: not allowed yet | Nothing is requested from it; its items are listed as `site-access-not-granted` |
+| Issue key in a field not found on the first connected Jira | The next connected Jira is tried |
+| Settings file broken, wrong format or with tokens | Not imported (or the tokens are dropped), with the reason shown |
 | Confluence Cloud REST v1 unavailable | Falls back to REST v2; if that fails too, exports the page as shown in the tab |
 | File too large, or the total file limit reached | File skipped and listed with the reason |
 | Same file name twice | Saved as `name-2.ext` |
 | Unsafe file names (Windows reserved names, `:`, `?`, very long names) | Cleaned up |
-| Invalid setting (bad pattern, wrong key, number out of range) | Shown in the popup; numbers are clamped |
+| Invalid setting (bad pattern, wrong key, bad site address, number out of range) | Shown in the popup and settings page; numbers are clamped |
 | Page open in the editor | Warns that the last published version is exported |
 | Export already running in the tab | Shows its progress and offers Cancel |
 | Cancel | Finishes the item in progress, saves a zip marked incomplete |
@@ -224,8 +300,8 @@ block at the top of the file. The file is too large for a bookmarklet.
 
 ## Limits
 
-- Only the site the export starts on is read. Links to other Confluence or Jira
-  sites are listed, not followed.
+- Other Confluence or Jira sites are read only when they are connected, allowed,
+  and you are logged in to them in the same browser.
 - Images hosted on other websites are not downloaded; their address is kept.
 - Diagrams without a PNG preview, and live Jira tables inside Confluence, are
   kept as names or issue keys. The page source still has the macro.
@@ -236,10 +312,10 @@ block at the top of the file. The file is too large for a bookmarklet.
 
 ## Privacy
 
-The extension reads only the tab you click it on, and only when you click it. It
-uses your existing session in the browser and saves the result to your own
-Downloads folder. It has no servers, no analytics, and makes no network requests
-other than to the site you are exporting from. See [PRIVACY.md](PRIVACY.md).
+The extension reads the tab you click it on, when you click it, and the
+connected sites you allowed, while an export runs. It uses your existing browser
+login and saves the result to your own Downloads folder. It has no servers and no
+analytics, and it makes no network requests other than to those sites. See [PRIVACY.md](PRIVACY.md).
 
 ## Build and publish
 
